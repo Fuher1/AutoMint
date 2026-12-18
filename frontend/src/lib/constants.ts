@@ -4,7 +4,18 @@
  * All NEXT_PUBLIC_* vars are inlined at build time by Next.js.
  * Non-public vars are only accessible server-side.
  */
-import { StrKey } from "@stellar/stellar-sdk";
+/**
+ * Minimal contract ID validator used at boot.
+ *
+ * We intentionally avoid importing `@stellar/stellar-sdk` here: this module is
+ * pulled into the root layout/footer, and the SDK would bloat the landing page
+ * bundle (see `frontend/scripts/check-bundle-size.js`).
+ */
+const CONTRACT_ID_RE = /^C[A-Z2-7]{55}$/;
+
+function isValidContractId(id: string): boolean {
+  return CONTRACT_ID_RE.test(id);
+}
 
 /**
  * Soroban RPC endpoints used for transaction simulation and submission.
@@ -154,12 +165,10 @@ export function validateEnv(env: Record<string, string | undefined> = process.en
       );
       continue;
     }
-    try {
-      if (!StrKey.isValidContract(id)) {
-        problems.push(`${name} failed StrKey checksum validation — check for a typo in .env.local`);
-      }
-    } catch {
-      problems.push(`${name} failed StrKey checksum validation — check for a typo in .env.local`);
+    if (!isValidContractId(id)) {
+      problems.push(
+        `${name} is malformed (expected a 56-character StrKey contract ID starting with "C") — check for a typo in .env.local`
+      );
     }
   }
 

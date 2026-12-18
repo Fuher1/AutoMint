@@ -17,12 +17,12 @@ The `testnet-implementation` branch contains a fully implemented, working testne
 
 | Contract | Path | Language | Implementation Status | Test Coverage | Key Features |
 |---|---|---|---|---|---|
-| **Registry** | `contracts/registry/` | Rust | Production-ready | Comprehensive | Profile registration, unique usernames, points ledger, leaderboard sorting |
-| **BotNFT** | `contracts/bot_nft/` | Rust | Production-ready | Comprehensive | Sequential minting, 5 bot tiers, ownership transfer, TTL renewal |
-| **Accrual** | `contracts/accrual/` | Rust | Production-ready | Comprehensive | Time-based point math, $AMT mint redemption, threshold logic |
-| **Marketplace**| `contracts/marketplace/` | Rust | Production-ready | Comprehensive | P2P bot escrow, positive price validation, 2.5% admin fee, cancellation |
-| **AMT Token** | `contracts/token/` | Rust | Production-ready | Comprehensive | SEP-41 compliant token, minting, burning, allowances, set_admin transfer |
-| **Testutils** | `contracts/testutils/` | Rust | Production-ready | Internal | Shared ledger time advance helpers (`advance_ledger`, `advance_past_ttl`) |
+| **Registry** | `contracts/registry/` | Rust | Testnet (active development) | Comprehensive | Profile registration, unique usernames, points ledger, leaderboard sorting |
+| **BotNFT** | `contracts/bot_nft/` | Rust | Testnet (active development) | Comprehensive | Sequential minting, 5 bot tiers, ownership transfer, TTL renewal |
+| **Accrual** | `contracts/accrual/` | Rust | Testnet (active development) | Comprehensive | Time-based point math, $AMT mint redemption, threshold logic |
+| **Marketplace**| `contracts/marketplace/` | Rust | Testnet (active development) | Comprehensive | P2P bot escrow, configurable admin fee (`set_fee_bps`), creator royalty, cancellation |
+| **AMT Token** | `contracts/token/` | Rust | Testnet (active development) | Comprehensive | SEP-41 compliant token, minting, burning, allowances, set_admin transfer |
+| **Testutils** | `contracts/testutils/` | Rust | Internal utility | Internal | Shared ledger time advance helpers (`advance_ledger`, `advance_past_ttl`) |
 
 ### Frontend Status Table
 
@@ -68,7 +68,7 @@ flowchart TD
 | **Gold** | 7,500 XLM | 100 pt/hr | 100 points |
 | **Diamond** | 25,000 XLM | 500 pt/hr | 100 points |
 
-*Marketplace Trading Fee: 2.5% (250 bps).*
+*Marketplace fees: admin fee is configurable on-chain via `set_fee_bps` (default 2.5% / 250 bps, capped). Sales also route a creator royalty when configured.*
 
 ---
 

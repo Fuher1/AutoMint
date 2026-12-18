@@ -114,8 +114,9 @@ export function useMintTierBot() {
         id: "mint_tier",
         label: "mint",
         successMessage: "Tier bot minted successfully!",
+        onStatus: (s) => trackStatus(txId, `Mint ${tier} bot`, s),
       });
-      trackStatus(txId, "Mint", status);
+      trackStatus(txId, `Mint ${tier} bot`, status);
       return status;
     },
     onSuccess: (_status, { tier }) => {
