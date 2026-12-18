@@ -1,9 +1,4 @@
-import {
-  Contract,
-  rpc,
-  nativeToScVal,
-  xdr,
-} from "@stellar/stellar-sdk";
+import { Contract, rpc, nativeToScVal, xdr } from "@stellar/stellar-sdk";
 import {
   CONTRACT_ADDRESSES,
   type ContractName,
@@ -12,24 +7,21 @@ import {
   STELLAR_NETWORK_PASSPHRASE,
   ANONYMOUS_READ_SOURCE,
 } from "./constants";
-import {
-  rpcCall,
-  simulateContractCall,
-  addressToScVal,
-  u64ToScVal,
-  i128ToScVal,
-} from "./stellar";
+import { rpcCall, simulateContractCall, addressToScVal, u64ToScVal, i128ToScVal } from "./stellar";
 import { useWalletStore } from "@/store/walletStore";
 import type {
   BotNFT,
   UserProfile,
   BotTier,
   MarketplaceListing,
+  BotOffer,
+  OfferStatus,
   AccrualState,
   TierStats,
   TierInfo,
 } from "@/types";
 import { TIER_ORDER } from "@/types";
+import { isListingExpired } from "./format";
 
 // Generated bindings (AM-151): every contract call below is typed against the
 // Rust signatures via the stellar CLI output in `frontend/src/lib/bindings/`.
@@ -44,9 +36,8 @@ import type { BotTier as ContractBotTier } from "./bindings/bot_nft/src";
 // Using `extends` with `unknown` ensures the check does not error even if the
 // generated `u64`/`u32` branded types are not exactly `bigint`/`number`.
 // Each check fails to compile if the generated binding drifts from the domain shape.
-const _checkUserProfile: { address: string; username: string } =
-  {} as ContractUserProfile;
-const _checkBotTier: string = {} as ContractBotTier;
+const _checkUserProfile: { address: string; username: string } = {} as ContractUserProfile;
+const _checkBotTier: ContractBotTier = {} as ContractBotTier;
 void _checkUserProfile;
 void _checkBotTier;
 
@@ -80,15 +71,13 @@ export function toBigInt(v: unknown, field: string): bigint {
   if (typeof v === "string") {
     if (/^-?\d+$/.test(v)) return BigInt(v);
     throw new Error(
-      `toBigInt: field "${field}" must be a base-10 integer string, got ${JSON.stringify(v)}`
+      `toBigInt: field "${field}" must be a base-10 integer string, got ${JSON.stringify(v)}`,
     );
   }
   if (v === undefined || v === null) {
     throw new Error(`toBigInt: required field "${field}" is missing`);
   }
-  throw new Error(
-    `toBigInt: field "${field}" has unsupported type ${typeof v}: ${String(v)}`
-  );
+  throw new Error(`toBigInt: field "${field}" has unsupported type ${typeof v}: ${String(v)}`);
 }
 
 /**
@@ -101,11 +90,7 @@ export function toBigInt(v: unknown, field: string): bigint {
  * @param fallback - value to use when the field is absent.
  * @param field - contract/struct field name, quoted back in the error.
  */
-export function toBigIntOr(
-  v: unknown,
-  fallback: bigint,
-  field = "value"
-): bigint {
+export function toBigIntOr(v: unknown, fallback: bigint, field = "value"): bigint {
   if (v === undefined || v === null) return fallback;
   return toBigInt(v, field);
 }
@@ -142,7 +127,7 @@ function defaultSource(sourceAddress?: string): string {
 
   throw new Error(
     "No simulation source available. " +
-    "Connect a wallet or set NEXT_PUBLIC_SIMULATION_SOURCE in .env.local."
+      "Connect a wallet or set NEXT_PUBLIC_SIMULATION_SOURCE in .env.local.",
   );
 }
 
@@ -168,7 +153,7 @@ async function buildTxXdr(
   contractId: string,
   method: string,
   args: xdr.ScVal[],
-  sourceAddress: string
+  sourceAddress: string,
 ): Promise<string> {
   // TransactionBuilder is imported here, and only here: every read in this
   // file goes through simulateContractCall, so this is the single place that
@@ -211,9 +196,7 @@ async function buildTxXdr(
  * profiles recorded before #373 (and older mocks) omit it, so it falls back
  * to the normalized `username` rather than throwing.
  */
-export function parseUserProfile(
-  rawData: Record<string, unknown>
-): UserProfile {
+export function parseUserProfile(rawData: Record<string, unknown>): UserProfile {
   const address = String(rawData.address ?? "");
   const username = String(rawData.username ?? "");
   const display_name = String(rawData.display_name || username);
@@ -223,9 +206,7 @@ export function parseUserProfile(
   // field is observable as 0 rather than a throw (the required `total_points`
   // still throws, and a present-but-garbage value still throws via toBigInt).
   const claimed_amt = toBigIntOr(rawData.claimed_amt, 0n, "claimed_amt");
-  const registered_at = Number(
-    toBigIntOr(rawData.registered_at, 0n, "registered_at")
-  );
+  const registered_at = Number(toBigIntOr(rawData.registered_at, 0n, "registered_at"));
   const bot_count = Number(toBigIntOr(rawData.bot_count, 0n, "bot_count"));
 
   return {
@@ -255,13 +236,7 @@ export function parseUserProfile(
  * to `"Basic"` and understating a bot's value. A real-simulation fixture is
  * in `contracts.test.ts` (`realBotFixture`).
  */
-const VALID_BOT_TIERS: readonly BotTier[] = [
-  "Basic",
-  "Bronze",
-  "Silver",
-  "Gold",
-  "Diamond",
-];
+const VALID_BOT_TIERS: readonly BotTier[] = ["Basic", "Bronze", "Silver", "Gold", "Diamond"];
 
 /**
  * Shared by every parser that decodes a `BotTier` field (bots, marketplace
@@ -276,19 +251,42 @@ function parseBotTier(rawTier: unknown, context: string): BotTier {
     }
     return rawTier as BotTier;
   }
-  if (
-    Array.isArray(rawTier) &&
-    rawTier.length === 1 &&
-    typeof rawTier[0] === "string"
-  ) {
+  if (Array.isArray(rawTier) && rawTier.length === 1 && typeof rawTier[0] === "string") {
     const candidate = rawTier[0] as string;
     if (!VALID_BOT_TIERS.includes(candidate as BotTier)) {
       throw new Error(`${context}: unrecognized tier "${candidate}"`);
     }
     return candidate as BotTier;
   }
+  // Soroban encodes unit enum variants as u32 discriminants (Basic=0 … Diamond=4).
+  // bot_nft test snapshots store `tier` as `{"u32": 0}`; scValToNative yields
+  // the raw number for unrecognized enums when the client lacks the ABI.
+  if (typeof rawTier === "number" && Number.isInteger(rawTier)) {
+    const name = VALID_BOT_TIERS[rawTier];
+    if (!name) {
+      throw new Error(
+        `${context}: u32 tier discriminant ${rawTier} out of range 0–${VALID_BOT_TIERS.length - 1}`,
+      );
+    }
+    return name;
+  }
+  if (
+    rawTier !== null &&
+    typeof rawTier === "object" &&
+    "u32" in (rawTier as object) &&
+    typeof (rawTier as Record<string, unknown>).u32 === "number"
+  ) {
+    const idx = (rawTier as Record<string, unknown>).u32 as number;
+    const name = VALID_BOT_TIERS[idx];
+    if (!name) {
+      throw new Error(
+        `${context}: u32 tier discriminant ${idx} out of range 0–${VALID_BOT_TIERS.length - 1}`,
+      );
+    }
+    return name;
+  }
   throw new Error(
-    `${context}: unexpected tier shape ${JSON.stringify(rawTier)}; expected "Gold" or ["Gold"]`
+    `${context}: unexpected tier shape ${JSON.stringify(rawTier)}; expected "Gold", ["Gold"], 0–4, or {u32: 0–4}`,
   );
 }
 
@@ -299,23 +297,20 @@ export function parseBotNFT(rawData: Record<string, unknown>): BotNFT {
     id: toBigInt(rawData.id, "id"),
     nickname: rawData.nickname != null ? String(rawData.nickname) : undefined,
     owner: String(rawData.owner ?? ""),
+    // The bot struct carries `minter` (the royalty recipient). Fall back to
+    // the owner so legacy fixtures/mocks render without a phantom royalty.
+    minter: rawData.minter != null ? String(rawData.minter) : String(rawData.owner ?? ""),
     tier,
     accrual_rate: toBigInt(rawData.accrual_rate, "accrual_rate"),
     minted_at: Number(toBigIntOr(rawData.minted_at, 0n, "minted_at")),
-    last_claim_timestamp: toBigIntOr(
-      rawData.last_claim_timestamp,
-      0n,
-      "last_claim_timestamp"
-    ),
+    last_claim_timestamp: toBigIntOr(rawData.last_claim_timestamp, 0n, "last_claim_timestamp"),
   };
 }
 
 /**
  * Parse a raw scVal map from the marketplace contract into a typed MarketplaceListing.
  */
-export function parseListing(
-  rawData: Record<string, unknown>
-): MarketplaceListing {
+export function parseListing(rawData: Record<string, unknown>): MarketplaceListing {
   return {
     id: toBigInt(rawData.id, "id"),
     seller: String(rawData.seller ?? ""),
@@ -325,6 +320,45 @@ export function parseListing(
     currency: String(rawData.currency ?? ""),
     listed_at: toBigInt(rawData.listed_at, "listed_at"),
     active: Boolean(rawData.active),
+    expires_at:
+      rawData.expires_at == null ? undefined : toBigInt(rawData.expires_at, "expires_at"),
+  };
+}
+
+function parseOfferStatus(rawStatus: unknown, _context: string): OfferStatus {
+  if (typeof rawStatus === "string") {
+    if (rawStatus === "Active" || rawStatus === "Accepted" || rawStatus === "Cancelled") {
+      return rawStatus as OfferStatus;
+    }
+  }
+  if (Array.isArray(rawStatus) && rawStatus.length === 1 && typeof rawStatus[0] === "string") {
+    const candidate = rawStatus[0];
+    if (candidate === "Active" || candidate === "Accepted" || candidate === "Cancelled") {
+      return candidate as OfferStatus;
+    }
+  }
+  if (typeof rawStatus === "number" && Number.isInteger(rawStatus)) {
+    const variants: OfferStatus[] = ["Active", "Accepted", "Cancelled"];
+    if (variants[rawStatus]) {
+      return variants[rawStatus];
+    }
+  }
+  return "Active";
+}
+
+/**
+ * Parse a raw scVal map from the marketplace contract into a typed BotOffer (#1409).
+ */
+export function parseOffer(rawData: Record<string, unknown>): BotOffer {
+  return {
+    id: toBigInt(rawData.id, "id"),
+    buyer: String(rawData.buyer ?? ""),
+    bot_id: toBigInt(rawData.bot_id, "bot_id"),
+    amount: toBigInt(rawData.amount, "amount"),
+    currency: String(rawData.currency ?? ""),
+    created_at: toBigInt(rawData.created_at, "created_at"),
+    expires_at: toBigInt(rawData.expires_at, "expires_at"),
+    status: parseOfferStatus(rawData.status, "parseOffer"),
   };
 }
 
@@ -337,7 +371,7 @@ export async function getAmtBalance(userAddress: string): Promise<bigint> {
     CONTRACT_ADDRESSES.token,
     "balance",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return toBigInt(balance, "balance");
 }
@@ -351,7 +385,7 @@ export async function getAmtDecimals(sourceAddress?: string): Promise<number> {
     CONTRACT_ADDRESSES.token,
     "decimals",
     [],
-    defaultSource(sourceAddress)
+    defaultSource(sourceAddress),
   );
   const decimals = Number(raw);
   if (raw === null || raw === undefined || !Number.isInteger(decimals) || decimals < 0) {
@@ -361,57 +395,157 @@ export async function getAmtDecimals(sourceAddress?: string): Promise<number> {
 }
 
 /**
+ * Query `decimals()` on an arbitrary SEP-41 token contract.
+ * Use `getAmtDecimals` for the configured AMT token; use this when the
+ * listing's `currency` field may point to a different contract.
+ */
+export async function getTokenDecimals(
+  contractId: string,
+  sourceAddress?: string,
+): Promise<number> {
+  const raw = await simulateContractCall<number | bigint>(
+    contractId,
+    "decimals",
+    [],
+    defaultSource(sourceAddress),
+  );
+  const decimals = Number(raw);
+  if (raw === null || raw === undefined || !Number.isInteger(decimals) || decimals < 0) {
+    throw new Error(`decimals returned unexpected value ${String(raw)}`);
+  }
+  return decimals;
+}
+
+/**
+ * Query `symbol()` on an arbitrary SEP-41 token contract.
+ * Falls back to a truncated contract address if the call fails (e.g. native
+ * XLM asset wrapper contracts that may not expose `symbol`).
+ */
+export async function getTokenSymbol(contractId: string, sourceAddress?: string): Promise<string> {
+  try {
+    const raw = await simulateContractCall<string>(
+      contractId,
+      "symbol",
+      [],
+      defaultSource(sourceAddress),
+    );
+    if (typeof raw === "string" && raw.length > 0) return raw;
+  } catch {
+    // fall through to address-based fallback
+  }
+  // Truncated fallback: show first 6 + last 4 chars of the contract address.
+  return `${contractId.slice(0, 6)}…${contractId.slice(-4)}`;
+}
+
+/** Default listing duration: 7 days in seconds. */
+export const DEFAULT_LISTING_DURATION_SECS = BigInt(7 * 24 * 60 * 60);
+
+/**
  * Build the argument list for the marketplace's
- * `list_bot(seller: Address, bot_id: u64, price: i128, currency: Address)`.
+ * `list_bot(seller: Address, bot_id: u64, price: i128, currency: Address, duration_secs: u64)`.
  *
  * Order and ScVal types must match the Rust signature exactly — a wrong count
  * or type fails at simulation. `seller` is the address whose authorization the
  * contract requires, so it is the connected wallet; `currency` defaults to the
- * configured payment token.
+ * configured payment token; `durationSecs` defaults to 7 days.
  */
 export function buildListBotArgs(
   seller: string,
   botId: bigint,
   price: bigint,
-  currency: string = CONTRACT_ADDRESSES.token
+  currency: string = CONTRACT_ADDRESSES.token,
+  durationSecs: bigint = DEFAULT_LISTING_DURATION_SECS,
 ): xdr.ScVal[] {
   return [
     addressToScVal(seller),
     u64ToScVal(botId),
     i128ToScVal(price),
     addressToScVal(currency),
+    u64ToScVal(durationSecs),
   ];
 }
 
 /**
- * List a bot on the marketplace.
- * Transfers bot to marketplace contract and creates listing.
+ * Build the argument list for the marketplace's
+ * `update_price(seller: Address, listing_id: u64, new_price: i128)` (#1406).
  */
-export async function listBot(
-  userAddress: string,
-  botId: bigint,
-  price: bigint,
-  currency: string = CONTRACT_ADDRESSES.token
-): Promise<string> {
-  return buildTxXdr(
-    CONTRACT_ADDRESSES.marketplace,
-    "list_bot",
-    buildListBotArgs(userAddress, botId, price, currency),
-    userAddress
-  );
+export function buildUpdatePriceArgs(
+  seller: string,
+  listingId: bigint,
+  newPrice: bigint,
+): xdr.ScVal[] {
+  return [
+    addressToScVal(seller),
+    u64ToScVal(listingId),
+    i128ToScVal(newPrice),
+  ];
 }
 
 /**
- * Buy a bot from the marketplace.
- * Transfers AMT tokens to seller and bot to buyer.
+ * Build the argument list for the marketplace's
+ * `reclaim_expired(listing_id: u64)` (#1407).
  */
-export async function buyBot(address: string, listingId: bigint): Promise<string> {
-  return buildTxXdr(
+export function buildReclaimExpiredArgs(listingId: bigint): xdr.ScVal[] {
+  return [u64ToScVal(listingId)];
+}
+
+/**
+ * Build the argument list for the marketplace's
+ * `accept_offer(seller: Address, offer_id: u64)` (#1409).
+ */
+export function buildAcceptOfferArgs(seller: string, offerId: bigint): xdr.ScVal[] {
+  return [addressToScVal(seller), u64ToScVal(offerId)];
+}
+
+/**
+ * Build the argument list for the marketplace's
+ * `dismiss_offer(caller: Address, offer_id: u64)` (#1409).
+ */
+export function buildDismissOfferArgs(caller: string, offerId: bigint): xdr.ScVal[] {
+  return [addressToScVal(caller), u64ToScVal(offerId)];
+}
+
+/** Longest an offer may stay open, matching the contract's MAX_OFFER_DURATION (30 days). */
+export const MAX_OFFER_DURATION_SECS = 2_592_000;
+
+/**
+ * Build the argument list for the marketplace's
+ * `make_offer(buyer, bot_id, amount, currency, expires_at)` (#1408).
+ * `amount` is in base units of `currency`; `expiresAt` is a ledger timestamp in seconds.
+ */
+export function buildMakeOfferArgs(
+  buyer: string,
+  botId: bigint,
+  amount: bigint,
+  currency: string,
+  expiresAt: bigint,
+): xdr.ScVal[] {
+  return [
+    addressToScVal(buyer),
+    u64ToScVal(botId),
+    i128ToScVal(amount),
+    addressToScVal(currency),
+    u64ToScVal(expiresAt),
+  ];
+}
+
+/**
+ * Query active offers for a specific bot via `get_offers_for_bot(bot_id: u64)` (#1409).
+ */
+export async function getOffersForBot(
+  botId: bigint,
+  sourceAddress?: string,
+): Promise<BotOffer[]> {
+  const raw = await simulateContractCall<Record<string, unknown>[]>(
     CONTRACT_ADDRESSES.marketplace,
-    "buy_bot",
-    [addressToScVal(address), u64ToScVal(listingId)],
-    address
+    "get_offers_for_bot",
+    [u64ToScVal(botId)],
+    defaultSource(sourceAddress),
   );
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.map((entry) => parseOffer(entry));
 }
 
 /**
@@ -423,20 +557,18 @@ export async function buyBot(address: string, listingId: bigint): Promise<string
  */
 export async function getLeaderboard(
   limit: number = 50,
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<UserProfile[]> {
   const raw = await simulateContractCall<Record<string, unknown>[]>(
     CONTRACT_ADDRESSES.registry,
     "get_leaderboard",
     [nativeToScVal(limit, { type: "u32" })],
-    defaultSource(sourceAddress)
+    defaultSource(sourceAddress),
   );
   // The contract always returns an array; a non-array means a schema mismatch
   // (e.g. wrong contract ID), not an empty leaderboard.
   if (!Array.isArray(raw)) {
-    throw new Error(
-      `get_leaderboard returned unexpected type ${typeof raw}; expected array`
-    );
+    throw new Error(`get_leaderboard returned unexpected type ${typeof raw}; expected array`);
   }
   return raw.map((entry) => parseUserProfile(entry));
 }
@@ -451,7 +583,7 @@ export async function getSeason(sourceAddress?: string): Promise<number> {
     CONTRACT_ADDRESSES.registry,
     "get_season",
     [],
-    defaultSource(sourceAddress)
+    defaultSource(sourceAddress),
   );
   return Number(raw);
 }
@@ -467,20 +599,17 @@ export async function getSeason(sourceAddress?: string): Promise<number> {
 export async function getLeaderboardForSeason(
   season: number,
   limit: number = 50,
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<UserProfile[]> {
   const raw = await simulateContractCall<Record<string, unknown>[]>(
     CONTRACT_ADDRESSES.registry,
     "get_leaderboard_for_season",
-    [
-      nativeToScVal(season, { type: "u32" }),
-      nativeToScVal(limit, { type: "u32" }),
-    ],
-    defaultSource(sourceAddress)
+    [nativeToScVal(season, { type: "u32" }), nativeToScVal(limit, { type: "u32" })],
+    defaultSource(sourceAddress),
   );
   if (!Array.isArray(raw)) {
     throw new Error(
-      `get_leaderboard_for_season returned unexpected type ${typeof raw}; expected array`
+      `get_leaderboard_for_season returned unexpected type ${typeof raw}; expected array`,
     );
   }
   return raw.map((entry) => {
@@ -550,16 +679,13 @@ function isMissingGetRankMethod(error: unknown): boolean {
   );
 }
 
-async function getRegistryRank(
-  userAddress: string,
-  sourceAddress: string
-): Promise<number | null> {
+async function getRegistryRank(userAddress: string, sourceAddress: string): Promise<number | null> {
   try {
     const raw = await simulateContractCall<number | bigint>(
       CONTRACT_ADDRESSES.registry,
       "get_rank",
       [nativeToScVal(userAddress, { type: "address" })],
-      sourceAddress
+      sourceAddress,
     );
     const rank = Number(raw);
     if (!Number.isInteger(rank) || rank <= 0 || rank >= UNRANKED_SENTINEL) {
@@ -573,6 +699,31 @@ async function getRegistryRank(
 }
 
 /**
+ * Ask the registry where a user stands on one season's board (#1452).
+ * `null` when unranked for that season or when the registry predates
+ * `get_season_rank`.
+ */
+export async function getSeasonRank(
+  season: number,
+  userAddress: string,
+  sourceAddress?: string,
+): Promise<number | null> {
+  try {
+    const raw = await simulateContractCall<number | bigint>(
+      CONTRACT_ADDRESSES.registry,
+      "get_season_rank",
+      [nativeToScVal(season, { type: "u32" }), nativeToScVal(userAddress, { type: "address" })],
+      sourceAddress ?? userAddress,
+    );
+    const rank = Number(raw);
+    return Number.isInteger(rank) && rank > 0 && rank < UNRANKED_SENTINEL ? rank : null;
+  } catch (error) {
+    if (/get_season_rank/i.test(error instanceof Error ? error.message : String(error))) return null;
+    throw error;
+  }
+}
+
+/**
  * Resolve the connected user's own leaderboard standing.
  *
  * Returns `null` when there is nothing to show — an unregistered address
@@ -580,7 +731,7 @@ async function getRegistryRank(
  */
 export async function getUserRank(
   userAddress: string,
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<UserRank | null> {
   const source = sourceAddress ?? userAddress;
   const board = await getLeaderboard(RANK_WINDOW, source);
@@ -617,40 +768,120 @@ export async function getUserRank(
 }
 
 /**
- * Mint a bot of a specific tier (AM-004/AM-013).
- *
- * Calls `mint_tier` (not `mint` — no such method exists) and encodes `tier`
- * as the Soroban `Tier` enum (`ScVec([ScSymbol(tier)])`, which is how
- * `contracttype` unit enums are XDR-encoded) and `token` as an `Address`,
- * not a string. The `token` argument will be dropped once AM-004 removes it
- * from the contract; until then it is required.
+ * Encode a tier as the on-chain `BotTier`. The Rust enum is
+ * `#[contracttype] #[repr(u32)]` with explicit discriminants (Basic = 0 …
+ * Diamond = 4), so Soroban encodes it as a plain `ScU32`, not the
+ * `ScVec([ScSymbol])` shape used for unit enums without discriminants.
  */
-export async function mintTierBot(address: string, tier: string, token: string): Promise<string> {
+export function tierToScVal(tier: BotTier): xdr.ScVal {
+  const index = TIER_ORDER.indexOf(tier);
+  if (index === -1) throw new Error(`Unknown tier: ${tier}`);
+  return xdr.ScVal.scvU32(index);
+}
+
+/**
+ * Argument list for bot_nft `mint_tier(owner: Address, tier: BotTier)`.
+ * The contract charges the tier price in its configured payment token, so
+ * no token argument is passed.
+ */
+export function buildMintTierArgs(owner: string, tier: BotTier): xdr.ScVal[] {
+  return [addressToScVal(owner), tierToScVal(tier)];
+}
+
+/**
+ * Mint a bot of a specific BotTier (AM-004/AM-013).
+ *
+ * Calls `mint_tier` (not `mint` — no such method exists). The contract uses
+ * its configured payment token and applies the selected tier's price.
+ */
+export async function mintTierBot(address: string, tier: BotTier): Promise<string> {
   return buildTxXdr(
     CONTRACT_ADDRESSES.botNft,
     "mint_tier",
-    [
-      nativeToScVal(address, { type: "address" }),
-      xdr.ScVal.scvVec([xdr.ScVal.scvSymbol(tier)]),
-      nativeToScVal(token, { type: "address" }),
-    ],
-    address
+    buildMintTierArgs(address, tier),
+    address,
   );
+}
+
+/** u64::MAX — what bot_nft `tier_remaining` returns for an uncapped tier. */
+export const TIER_UNCAPPED = BigInt("18446744073709551615");
+
+/**
+ * Remaining mint slots for `tier` from bot_nft `tier_remaining`. Returns
+ * {@link TIER_UNCAPPED} when the tier has no cap.
+ */
+export async function getTierRemaining(tier: BotTier, sourceAddress?: string): Promise<bigint> {
+  const raw = await simulateContractCall<bigint>(
+    CONTRACT_ADDRESSES.botNft,
+    "tier_remaining",
+    [tierToScVal(tier)],
+    defaultSource(sourceAddress),
+  );
+  return toBigInt(raw, "tier_remaining");
+}
+
+/**
+ * Argument list for bot_nft `transfer(bot_id: u64, from: Address, to: Address)`.
+ * `from` must be the connected wallet — the contract requires its auth and
+ * rejects with `NotOwner` otherwise.
+ */
+export function buildTransferBotArgs(botId: bigint, from: string, to: string): xdr.ScVal[] {
+  return [u64ToScVal(botId), addressToScVal(from), addressToScVal(to)];
+}
+
+/** Marketplace `is_paused()`: list, buy, update_price and offers are rejected while true. */
+export async function isMarketplacePaused(sourceAddress?: string): Promise<boolean> {
+  const raw = await simulateContractCall<boolean>(
+    CONTRACT_ADDRESSES.marketplace,
+    "is_paused",
+    [],
+    defaultSource(sourceAddress),
+  );
+  return raw === true;
+}
+
+/**
+ * Token `paused()`: transfers, mints and burns are rejected while true, which
+ * blocks buying bots, paid tier mints and claiming AMT.
+ */
+export async function isTokenPaused(sourceAddress?: string): Promise<boolean> {
+  const raw = await simulateContractCall<boolean>(
+    CONTRACT_ADDRESSES.token,
+    "paused",
+    [],
+    defaultSource(sourceAddress),
+  );
+  return raw === true;
+}
+
+/**
+ * Marketplace `get_min_price(currency)` — the floor `list_bot` enforces with
+ * `PriceTooLow`. Either the admin-set value or the default
+ * `ceil(10_000 / fee_bps)` base units.
+ */
+export async function getMinListingPrice(
+  currency: string,
+  sourceAddress?: string,
+): Promise<bigint> {
+  const raw = await simulateContractCall<bigint>(
+    CONTRACT_ADDRESSES.marketplace,
+    "get_min_price",
+    [addressToScVal(currency)],
+    defaultSource(sourceAddress),
+  );
+  return toBigInt(raw, "min_price");
 }
 
 /**
  * Cancel a marketplace listing.
  * Returns the bot to the seller's wallet.
  */
-export async function cancelListing(
-  userAddress: string,
-  listingId: bigint
-): Promise<string> {
+export async function cancelListing(userAddress: string, listingId: bigint): Promise<string> {
   return buildTxXdr(
     CONTRACT_ADDRESSES.marketplace,
     "cancel_listing",
     [addressToScVal(userAddress), u64ToScVal(listingId)],
-    userAddress
+    userAddress,
   );
 }
 
@@ -665,23 +896,22 @@ export async function cancelListing(
 export async function getActiveListings(
   start: number = 0,
   limit: number = 100,
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<MarketplaceListing[]> {
   const listingsRaw = await simulateContractCall<Record<string, unknown>[]>(
     CONTRACT_ADDRESSES.marketplace,
     "get_active_listings",
-    [
-      nativeToScVal(start, { type: "u64" }),
-      nativeToScVal(limit, { type: "u32" }),
-    ],
-    defaultSource(sourceAddress)
+    [nativeToScVal(start, { type: "u64" }), nativeToScVal(limit, { type: "u32" })],
+    defaultSource(sourceAddress),
   );
   if (!Array.isArray(listingsRaw)) {
     throw new Error(
-      `get_active_listings returned unexpected type ${typeof listingsRaw}; expected array`
+      `get_active_listings returned unexpected type ${typeof listingsRaw}; expected array`,
     );
   }
-  return listingsRaw.map((listing) => parseListing(listing));
+  return listingsRaw
+    .map((listing) => parseListing(listing))
+    .filter((listing) => !isListingExpired(listing));
 }
 
 /**
@@ -694,7 +924,7 @@ export async function getMarketStats(sourceAddress?: string): Promise<TierStats[
     CONTRACT_ADDRESSES.marketplace,
     "market_stats",
     [],
-    defaultSource(sourceAddress)
+    defaultSource(sourceAddress),
   );
   if (!Array.isArray(raw)) {
     throw new Error(`market_stats returned unexpected type ${typeof raw}; expected array`);
@@ -708,6 +938,37 @@ export async function getMarketStats(sourceAddress?: string): Promise<TierStats[
   }));
 }
 
+/** The marketplace's on-chain fee configuration (basis points). */
+export interface MarketplaceConfig {
+  admin: string;
+  botNft: string;
+  /** Platform fee in basis points of the sale price. */
+  feeBps: number;
+  /** Creator royalty in basis points, paid unless the seller is the minter. */
+  royaltyBps: number;
+}
+
+/**
+ * Read the marketplace `config()` — the source of truth for `fee_bps` and
+ * `royalty_bps`. Both are admin-configurable (`set_fee_bps`), so the UI must
+ * never hardcode the 2.5% default: the seller's "you receive" figure has to
+ * mirror `buy_bot`'s split exactly.
+ */
+export async function getMarketplaceConfig(sourceAddress?: string): Promise<MarketplaceConfig> {
+  const raw = await simulateContractCall<Record<string, unknown>>(
+    CONTRACT_ADDRESSES.marketplace,
+    "config",
+    [],
+    defaultSource(sourceAddress),
+  );
+  return {
+    admin: String(raw?.admin ?? ""),
+    botNft: String(raw?.bot_nft ?? ""),
+    feeBps: Number(toBigInt(raw?.fee_bps, "fee_bps")),
+    royaltyBps: Number(toBigInt(raw?.royalty_bps, "royalty_bps")),
+  };
+}
+
 /**
  * Get marketplace listings for a specific user.
  *
@@ -715,18 +976,16 @@ export async function getMarketStats(sourceAddress?: string): Promise<TierStats[
  * RPC outage. A non-array return indicates a schema mismatch and is thrown
  * rather than silently collapsed to [].
  */
-export async function getUserListings(
-  userAddress: string
-): Promise<MarketplaceListing[]> {
+export async function getUserListings(userAddress: string): Promise<MarketplaceListing[]> {
   const listingsRaw = await simulateContractCall<Record<string, unknown>[]>(
     CONTRACT_ADDRESSES.marketplace,
     "get_user_listings",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   if (!Array.isArray(listingsRaw)) {
     throw new Error(
-      `get_user_listings returned unexpected type ${typeof listingsRaw}; expected array`
+      `get_user_listings returned unexpected type ${typeof listingsRaw}; expected array`,
     );
   }
   return listingsRaw.map((listing) => parseListing(listing));
@@ -745,7 +1004,7 @@ export async function isRegistered(userAddress: string): Promise<boolean> {
     CONTRACT_ADDRESSES.registry,
     "is_registered",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return Boolean(result);
 }
@@ -830,43 +1089,7 @@ export async function bumpUserBots(userAddress: string, sourceAddress?: string):
     CONTRACT_ADDRESSES.botNft,
     "bump_user_bots",
     [nativeToScVal(userAddress, { type: "address" })],
-    source
-  );
-}
-
-/**
- * Query bot IDs by tier with contract-side paging (#398).
- */
-export async function getBotsByTier(
-  tier: BotTier,
-  page: number = 0,
-  sourceAddress?: string
-): Promise<bigint[]> {
-  const raw = await simulateContractCall(
-    CONTRACT_ADDRESSES.botNft,
-    "get_bots_by_tier",
-    [
-      nativeToScVal(tier, { type: "symbol" }),
-      nativeToScVal(page, { type: "u32" }),
-    ],
-    defaultSource(sourceAddress)
-  );
-  if (!Array.isArray(raw)) {
-    return [];
-  }
-  return raw.map((id) => toBigInt(id, "bot_id"));
-}
-
-/**
- * Start accrual for a user in the accrual contract. The contract derives the
- * rate from the user's bots (#319).
- */
-export async function startAccrual(userAddress: string): Promise<string> {
-  return buildTxXdr(
-    CONTRACT_ADDRESSES.accrual,
-    "start_accrual",
-    [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    source,
   );
 }
 
@@ -885,7 +1108,7 @@ export async function getAccrualState(userAddress: string): Promise<AccrualState
       CONTRACT_ADDRESSES.accrual,
       "get_accrual_state",
       [nativeToScVal(userAddress, { type: "address" })],
-      userAddress
+      userAddress,
     );
   } catch (err) {
     if (isNotFoundError(err) || isNotRegisteredError(err)) return null;
@@ -896,14 +1119,8 @@ export async function getAccrualState(userAddress: string): Promise<AccrualState
 
   return {
     last_claim_ts: toBigInt(stateRaw.last_claim_ts, "last_claim_ts"),
-    carry_points: toBigInt(
-      stateRaw.carry_points ?? stateRaw.total_claimed_points,
-      "carry_points"
-    ),
-    lifetime_points: toBigInt(
-      stateRaw.lifetime_points ?? 0n,
-      "lifetime_points"
-    ),
+    carry_points: toBigInt(stateRaw.carry_points ?? stateRaw.total_claimed_points, "carry_points"),
+    lifetime_points: toBigInt(stateRaw.lifetime_points ?? 0n, "lifetime_points"),
     rate: toBigIntOr(stateRaw.rate, 0n, "rate"),
     started_at: toBigIntOr(stateRaw.started_at, 0n, "started_at"),
   };
@@ -920,6 +1137,7 @@ function parseAccrualState(raw: Record<string, unknown> | null | undefined): Acc
     lifetime_points: toBigInt(raw.lifetime_points ?? 0n, "lifetime_points"),
     rate: toBigIntOr(raw.rate, 0n, "rate"),
     started_at: toBigIntOr(raw.started_at, 0n, "started_at"),
+    leftover: toBigIntOr(raw.leftover, 0n, "leftover"),
   };
 }
 
@@ -928,29 +1146,21 @@ function parseAccrualState(raw: Record<string, unknown> | null | undefined): Acc
  * in the same order as `userAddresses`; an address with no accrual record maps
  * to `null`. Errors propagate so React Query's `isError` path fires.
  */
-export async function getAccrualStates(
-  userAddresses: string[]
-): Promise<(AccrualState | null)[]> {
+export async function getAccrualStates(userAddresses: string[]): Promise<(AccrualState | null)[]> {
   if (userAddresses.length === 0) return [];
   if (userAddresses.length > MAX_ACCRUAL_BATCH) {
     throw new Error(
-      `getAccrualStates accepts at most ${MAX_ACCRUAL_BATCH} addresses, got ${userAddresses.length}`
+      `getAccrualStates accepts at most ${MAX_ACCRUAL_BATCH} addresses, got ${userAddresses.length}`,
     );
   }
   const raw = await simulateContractCall<(Record<string, unknown> | null)[]>(
     CONTRACT_ADDRESSES.accrual,
     "get_accrual_states",
-    [
-      xdr.ScVal.scvVec(
-        userAddresses.map((address) => nativeToScVal(address, { type: "address" }))
-      ),
-    ],
-    userAddresses[0] ?? defaultSource()
+    [xdr.ScVal.scvVec(userAddresses.map((address) => nativeToScVal(address, { type: "address" })))],
+    userAddresses[0] ?? defaultSource(),
   );
   if (!Array.isArray(raw)) {
-    throw new Error(
-      `get_accrual_states returned unexpected type ${typeof raw}; expected array`
-    );
+    throw new Error(`get_accrual_states returned unexpected type ${typeof raw}; expected array`);
   }
   return raw.map((entry) => parseAccrualState(entry));
 }
@@ -967,15 +1177,13 @@ export async function getAccrualStates(
  * via `useAccrualConfig()` (long `staleTime` — it only changes on
  * redeploy) rather than importing a constant.
  */
-export async function getAccrualConfig(
-  sourceAddress?: string
-): Promise<{ pointsPerAmt: number }> {
+export async function getAccrualConfig(sourceAddress?: string): Promise<{ pointsPerAmt: number }> {
   const source = defaultSource(sourceAddress);
   const raw = await simulateContractCall<Record<string, unknown>>(
     CONTRACT_ADDRESSES.accrual,
     "config",
     [],
-    source
+    source,
   );
   const pointsPerAmt = toBigInt(raw?.points_per_amt, "points_per_amt");
   return { pointsPerAmt: Number(pointsPerAmt) };
@@ -990,7 +1198,7 @@ export async function getPendingPoints(userAddress: string): Promise<bigint> {
     CONTRACT_ADDRESSES.accrual,
     "pending_points",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return toBigInt(raw, "pending_points");
 }
@@ -1008,7 +1216,7 @@ export async function claimPoints(userAddress: string): Promise<string> {
       nativeToScVal(CONTRACT_ADDRESSES.token, { type: "address" }),
       nativeToScVal(CONTRACT_ADDRESSES.registry, { type: "address" }),
     ],
-    userAddress
+    userAddress,
   );
 }
 
@@ -1027,10 +1235,7 @@ function isNotRegisteredError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = err.message;
   // Registry contract error code 1 = NotRegistered (ARCHITECTURE.md §Error Codes).
-  return (
-    msg.includes("NotRegistered") ||
-    /Error\(Contract,\s*#1\b/.test(msg)
-  );
+  return msg.includes("NotRegistered") || /Error\(Contract,\s*#1\b/.test(msg);
 }
 
 /**
@@ -1040,10 +1245,7 @@ function isNotRegisteredError(err: unknown): boolean {
 function isNotFoundError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
   const msg = err.message;
-  return (
-    msg.includes("NotFound") ||
-    /Error\(Contract,\s*#2\b/.test(msg)
-  );
+  return msg.includes("NotFound") || /Error\(Contract,\s*#2\b/.test(msg);
 }
 
 /**
@@ -1061,7 +1263,7 @@ export async function getUserProfile(userAddress: string): Promise<UserProfile |
       CONTRACT_ADDRESSES.registry,
       "get_user",
       [nativeToScVal(userAddress, { type: "address" })],
-      userAddress
+      userAddress,
     );
   } catch (err) {
     if (isNotRegisteredError(err)) return null;
@@ -1078,7 +1280,7 @@ export async function getUserPoints(userAddress: string): Promise<bigint> {
     CONTRACT_ADDRESSES.registry,
     "get_points",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return toBigInt(raw, "points");
 }
@@ -1089,7 +1291,7 @@ export async function getUserBotCount(userAddress: string): Promise<number> {
     CONTRACT_ADDRESSES.registry,
     "get_bot_count",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return Number(toBigInt(raw, "bot_count"));
 }
@@ -1100,7 +1302,7 @@ export async function getUserClaimedAmt(userAddress: string): Promise<bigint> {
     CONTRACT_ADDRESSES.registry,
     "get_claimed_amt",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return toBigInt(raw, "claimed_amt");
 }
@@ -1119,28 +1321,22 @@ export const MAX_USERS_BATCH = 50;
  */
 export async function getUsersBatch(
   addresses: string[],
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<(UserProfile | null)[]> {
   if (addresses.length === 0) return [];
   if (addresses.length > MAX_USERS_BATCH) {
     throw new Error(
-      `getUsersBatch accepts at most ${MAX_USERS_BATCH} addresses, got ${addresses.length}`
+      `getUsersBatch accepts at most ${MAX_USERS_BATCH} addresses, got ${addresses.length}`,
     );
   }
   const raw = await simulateContractCall<(Record<string, unknown> | null)[]>(
     CONTRACT_ADDRESSES.registry,
     "get_users_batch",
-    [
-      xdr.ScVal.scvVec(
-        addresses.map((address) => nativeToScVal(address, { type: "address" }))
-      ),
-    ],
-    sourceAddress ?? addresses[0] ?? defaultSource()
+    [xdr.ScVal.scvVec(addresses.map((address) => nativeToScVal(address, { type: "address" })))],
+    sourceAddress ?? addresses[0] ?? defaultSource(),
   );
   if (!Array.isArray(raw)) {
-    throw new Error(
-      `get_users_batch returned unexpected type ${typeof raw}; expected array`
-    );
+    throw new Error(`get_users_batch returned unexpected type ${typeof raw}; expected array`);
   }
   return raw.map((entry) => (entry ? parseUserProfile(entry) : null));
 }
@@ -1155,9 +1351,10 @@ export async function getUserBots(userAddress: string): Promise<bigint[]> {
     CONTRACT_ADDRESSES.botNft,
     "get_user_bots",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
-  if (!Array.isArray(raw)) throw new Error(`get_user_bots returned unexpected type ${typeof raw}; expected array`);
+  if (!Array.isArray(raw))
+    throw new Error(`get_user_bots returned unexpected type ${typeof raw}; expected array`);
   return raw.map((id) => toBigInt(id, "bot_id"));
 }
 
@@ -1172,9 +1369,12 @@ export async function getUserBotsDetailed(userAddress: string): Promise<BotNFT[]
     CONTRACT_ADDRESSES.botNft,
     "get_user_bots_detailed",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
-  if (!Array.isArray(raw)) throw new Error(`get_user_bots_detailed returned unexpected type ${typeof raw}; expected array`);
+  if (!Array.isArray(raw))
+    throw new Error(
+      `get_user_bots_detailed returned unexpected type ${typeof raw}; expected array`,
+    );
   return raw.map((entry) => parseBotNFT(entry));
 }
 
@@ -1187,7 +1387,7 @@ export async function getBotById(userAddress: string, botId: bigint): Promise<Bo
     CONTRACT_ADDRESSES.botNft,
     "get_bot",
     [nativeToScVal(botId, { type: "u64" })],
-    userAddress
+    userAddress,
   );
   return raw ? parseBotNFT(raw) : null;
 }
@@ -1201,19 +1401,9 @@ export async function getUserTotalRate(userAddress: string): Promise<bigint> {
     CONTRACT_ADDRESSES.botNft,
     "get_user_total_rate",
     [nativeToScVal(userAddress, { type: "address" })],
-    userAddress
+    userAddress,
   );
   return toBigInt(raw, "get_user_total_rate");
-}
-
-/**
- * Return the next bot ID to be assigned by bot_nft. Use as the exclusive
- * upper bound when paginating with `getBotsRange` (#391).
- */
-export async function getNextBotId(sourceAddress?: string): Promise<bigint> {
-  const source = defaultSource(sourceAddress);
-  const raw = await simulateContractCall(CONTRACT_ADDRESSES.botNft, "next_id", [], source);
-  return toBigInt(raw, "next_id");
 }
 
 /**
@@ -1223,14 +1413,14 @@ export async function getNextBotId(sourceAddress?: string): Promise<bigint> {
 export async function getBotsRange(
   startId: bigint,
   limit: number,
-  sourceAddress?: string
+  sourceAddress?: string,
 ): Promise<BotNFT[]> {
   const source = defaultSource(sourceAddress);
   const raw = await simulateContractCall(
     CONTRACT_ADDRESSES.botNft,
     "get_bots_range",
     [nativeToScVal(startId, { type: "u64" }), nativeToScVal(limit, { type: "u32" })],
-    source
+    source,
   );
   if (!Array.isArray(raw)) {
     throw new Error(`get_bots_range returned unexpected type ${typeof raw}; expected array`);
@@ -1251,12 +1441,10 @@ export async function getAllTiers(sourceAddress?: string): Promise<Record<BotTie
     CONTRACT_ADDRESSES.botNft,
     "all_tiers",
     [],
-    source
+    source,
   );
   if (!Array.isArray(raw) || raw.length !== 5) {
-    throw new Error(
-      `all_tiers returned unexpected shape; expected array of 5 TierInfo structs`
-    );
+    throw new Error(`all_tiers returned unexpected shape; expected array of 5 TierInfo structs`);
   }
   const entries = TIER_ORDER.map((tier, index): [BotTier, TierInfo] => {
     const item = raw[index];
@@ -1345,9 +1533,14 @@ export function __resetPreflightForTests(): void {
  *
  * Cheap reads used: registry `total_users`, bot_nft `admin`, accrual
  * `admin`, marketplace `next_listing_id`, token `decimals`.
+ *
+ * Pass `{ force: true }` to discard the cached report and re-run the checks.
  */
-export function preflight(sourceAddress?: string): Promise<PreflightReport> {
-  if (_preflightCache) return _preflightCache;
+export function preflight(
+  sourceAddress?: string,
+  options: { force?: boolean } = {},
+): Promise<PreflightReport> {
+  if (_preflightCache && !options.force) return _preflightCache;
 
   _preflightCache = (async (): Promise<PreflightReport> => {
     let source: string;
@@ -1373,10 +1566,20 @@ export function preflight(sourceAddress?: string): Promise<PreflightReport> {
       method: string;
       args: xdr.ScVal[];
     }> = [
-      { name: "registry", contractId: CONTRACT_ADDRESSES.registry, method: "total_users", args: [] },
+      {
+        name: "registry",
+        contractId: CONTRACT_ADDRESSES.registry,
+        method: "total_users",
+        args: [],
+      },
       { name: "botNft", contractId: CONTRACT_ADDRESSES.botNft, method: "admin", args: [] },
       { name: "accrual", contractId: CONTRACT_ADDRESSES.accrual, method: "admin", args: [] },
-      { name: "marketplace", contractId: CONTRACT_ADDRESSES.marketplace, method: "next_listing_id", args: [] },
+      {
+        name: "marketplace",
+        contractId: CONTRACT_ADDRESSES.marketplace,
+        method: "next_listing_id",
+        args: [],
+      },
       { name: "token", contractId: CONTRACT_ADDRESSES.token, method: "decimals", args: [] },
     ];
 
@@ -1395,7 +1598,7 @@ export function preflight(sourceAddress?: string): Promise<PreflightReport> {
             error,
           };
         }
-      })
+      }),
     );
 
     return { ok: results.every((r) => r.ok), results };

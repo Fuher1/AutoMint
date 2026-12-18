@@ -1,0 +1,81 @@
+# AutoMint GitHub Repository Labels
+#
+# This file is the single source of truth for repository labels.
+# .github/workflows/label-sync.yml creates/updates them on push. Labels are
+# never deleted by the sync; remove stale ones manually in GitHub.
+
+- name: "area:contracts"
+  color: "0052cc"
+  description: "Issues and PRs related to Soroban smart contracts in contracts/"
+
+- name: "area:frontend"
+  color: "1d76db"
+  description: "Issues and PRs related to the Next.js frontend application"
+
+- name: "area:docs"
+  color: "0075ca"
+  description: "Issues and PRs related to project documentation and ADRs"
+
+- name: "area:infra"
+  color: "5319e7"
+  description: "Issues and PRs related to CI, GitHub Actions, Docker, toolchains, or repository configuration"
+
+- name: "contract:registry"
+  color: "d4c5f9"
+  description: "Soroban User Profile & Leaderboard Registry Contract"
+
+- name: "contract:bot_nft"
+  color: "d4c5f9"
+  description: "Soroban Bot NFT Minting & Tier Ownership Contract"
+
+- name: "contract:accrual"
+  color: "d4c5f9"
+  description: "Soroban Point Accrual & Token Mint Redemption Contract"
+
+- name: "contract:marketplace"
+  color: "d4c5f9"
+  description: "Soroban P2P Bot NFT Escrow Marketplace Contract"
+
+- name: "contract:token"
+  color: "d4c5f9"
+  description: "Soroban SEP-41 AMT Token Contract"
+
+- name: "type:bug"
+  color: "d93f0b"
+  description: "Something isn't working as expected"
+
+- name: "type:feature"
+  color: "a2eeef"
+  description: "New feature or enhancement proposal"
+
+- name: "type:security"
+  color: "b60205"
+  description: "Security vulnerability, smart contract invariant, or auth concern"
+
+- name: "type:refactor"
+  color: "cfd3d7"
+  description: "Code refactoring or structural improvement without behavior change"
+
+- name: "type:docs"
+  color: "0075ca"
+  description: "Documentation updates or corrections"
+
+- name: "difficulty:medium"
+  color: "fbca04"
+  description: "Requires moderate codebase understanding"
+
+- name: "difficulty:hard"
+  color: "d93f0b"
+  description: "Complex architectural or multi-contract changes"
+
+- name: "type:perf"
+  color: "f9d0c4"
+  description: "Performance improvements"
+
+- name: "type:a11y"
+  color: "c5def5"
+  description: "Accessibility improvements"
+
+- name: "type:test"
+  color: "bfdadc"
+  description: "Test coverage and test infrastructure"

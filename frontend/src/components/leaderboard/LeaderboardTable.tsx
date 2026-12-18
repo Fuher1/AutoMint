@@ -13,33 +13,64 @@ interface LeaderboardTableProps {
   isLoading: boolean;
 }
 
-function RankBadge({ rank }: { rank: number }) {
-  if (rank === 1) return <Trophy className="w-5 h-5" style={{ color: 'var(--gold)' }} />;
-  if (rank === 2) return <Medal className="w-5 h-5" style={{ color: '#C0C0C0' }} />;
-  if (rank === 3) return <Medal className="w-5 h-5" style={{ color: '#CD7F32' }} />;
-  return <span className="text-sm font-mono w-5 text-center" style={{ color: 'var(--muted)' }}>{rank}</span>;
+export interface LeaderboardTableProps {
+  users: LeaderboardUser[];
+  /** Connected wallet's public key — used to highlight the current user's row */
+  currentAddress?: string | null;
+  /**
+   * The connected user's own standing. Pinned to the bottom of the table
+   * when they fall outside the visible rows, so a user ranked #312 still
+   * sees where they are. Omitted (or `null`) for a disconnected visitor,
+   * and ignored when the user already has a row above.
+   */
+  currentUserRank?: UserRank | null;
+  /**
+   * Accrual state per address, fetched for all rows in one contract call
+   * (`useLeaderboardAccruals`, #420). When present for a row, the row also
+   * shows that user's lifetime accrued points.
+   */
+  accrualStates?: Record<string, AccrualState | null> | undefined;
+  /**
+   * User profiles per address, fetched for all rows in a single batch call
+   * (`useProfiles`). Used to hydrate usernames without per-row `get_user` lookups.
+   */
+  profiles?: Record<string, UserProfile | null> | undefined;
 }
 
-export function LeaderboardTable({ rankings, currentUserAddress, isLoading }: LeaderboardTableProps) {
-  if (isLoading) {
+const RANK_ICON: Record<number, { icon: string; color: string; label: string }> = {
+  1: { icon: "🥇", color: "text-gold", label: "1st place" },
+  2: { icon: "🥈", color: "text-tier-silver", label: "2nd place" },
+  3: { icon: "🥉", color: "text-tier-bronze", label: "3rd place" },
+};
+
+function LeaderboardTableComponent({
+  users,
+  currentAddress,
+  currentUserRank,
+  accrualStates,
+  profiles,
+}: LeaderboardTableProps) {
+  if (!users || users.length === 0) {
     return (
-      <div style={{ background: 'var(--card)', borderRadius: '20px', overflow: 'hidden' }}>
-        {Array.from({ length: 10 }).map((_, i) => <LeaderboardRowSkeleton key={i} />)}
+      <div data-testid="empty-leaderboard" className="text-muted text-sm text-center py-10">
+        No leaderboard data available
       </div>
     );
   }
 
-  if (rankings.length === 0) {
-    return (
-      <div
-        className="rounded-3xl p-16 text-center"
-        style={{ background: 'var(--card)' }}
-      >
-        <Bot className="w-12 h-12 mx-auto mb-3" style={{ color: 'var(--muted)', opacity: 0.4 }} />
-        <p style={{ color: 'var(--muted)' }}>No players yet. Be the first!</p>
-      </div>
-    );
-  }
+  const normalizedCurrentAddress = currentAddress?.toLowerCase() ?? null;
+
+  // The pinned row exists to tell a user something the table above cannot.
+  // Drop it when there is no connected wallet, when the contract had no
+  // standing to report, and when the user already occupies a visible row —
+  // a top-50 user gets the highlight, not a duplicate of themselves.
+  const isAlreadyVisible =
+    normalizedCurrentAddress !== null &&
+    users.some((user) => user.address.toLowerCase() === normalizedCurrentAddress);
+  const pinnedRank =
+    normalizedCurrentAddress !== null && currentUserRank && !isAlreadyVisible
+      ? currentUserRank
+      : null;
 
   return (
     <div style={{ background: 'var(--card)', borderRadius: '20px', overflow: 'hidden' }}>
@@ -122,3 +153,5 @@ export function LeaderboardTable({ rankings, currentUserAddress, isLoading }: Le
     </div>
   );
 }
+
+export const LeaderboardTable = React.memo(LeaderboardTableComponent);

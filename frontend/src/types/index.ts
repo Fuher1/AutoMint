@@ -1,4 +1,6 @@
-// ── Contract data types (matching Soroban contracttype structs) ───────────────
+/**
+ * Shared TypeScript types for the AutoMint frontend.
+ */
 
 export type BotTier = 'Basic' | 'Bronze' | 'Silver' | 'Gold' | 'Diamond';
 export type Tier = BotTier; // Alias for convenience
@@ -16,23 +18,57 @@ export interface BotNFT {
 }
 
 export interface UserProfile {
+  /** Wallet address the profile belongs to. Always present — `parseUserProfile`
+   *  reads it from the registry's `UserProfile.address` field. */
   address: string;
   username: string;
-  totalPoints: bigint;
+  /** Display username, original casing preserved (#373). The registry stores
+   *  it alongside the ASCII-lowercased `username` it compares for uniqueness;
+   *  `parseUserProfile` falls back to `username` for profiles recorded before
+   *  #373 shipped. */
+  display_name: string;
+  /** Total points accrued on-chain (registry `total_points`). */
+  total_points: bigint;
+  /** Alias for `total_points` kept for existing UI code. */
+  points: bigint;
+  claimed_amt: bigint;
+  /** Alias for `claimed_amt` (`claimedAmt` camelCase). */
   claimedAmt: bigint;
-  registeredAt: bigint;
+  registered_at: number;
+  /** Alias for `registered_at` (`registeredAt` camelCase). */
+  registeredAt: number;
+  bot_count: number;
+  /** Alias for `bot_count` (`botCount` camelCase). */
   botCount: number;
 }
 
-export interface Listing {
+export interface BotNFT {
+  id: bigint;
+  /** Owner-set nickname; undefined when unset. Use `tier` to derive a display name. */
+  nickname?: string | undefined;
+  owner: string;
+  /**
+   * Original minter (the creator royalty recipient). Older cached/mock records
+   * omit it, in which case it is treated as `owner` so no royalty is shown.
+   */
+  minter?: string | undefined;
+  tier: BotTier;
+  accrual_rate: bigint;
+  minted_at: number;
+  last_claim_timestamp: bigint;
+}
+
+export interface MarketplaceListing {
   id: bigint;
   seller: string;
-  botId: bigint;
-  botTier: number;
-  price: bigint; // in stroops
+  bot_id: bigint;
+  bot_tier: BotTier;
+  price: bigint;
   currency: string;
-  listedAt: bigint;
+  listed_at: bigint;
   active: boolean;
+  /** Ledger timestamp (seconds) after which `buy_bot` rejects the listing. */
+  expires_at?: bigint | undefined;
 }
 
 // Alias for marketplace listings
@@ -62,105 +98,108 @@ export interface TierStats {
 
 // ── UI state types ────────────────────────────────────────────────────────────
 
-export type WalletStatus = 'disconnected' | 'connecting' | 'connected' | 'error';
+export type OfferStatus = "Active" | "Accepted" | "Cancelled";
 
-export interface WalletState {
-  status: WalletStatus;
-  publicKey: string | null;
-  network: string | null;
-  error: string | null;
+export interface BotOffer {
+  id: bigint;
+  buyer: string;
+  bot_id: bigint;
+  amount: bigint;
+  currency: string;
+  created_at: bigint;
+  expires_at: bigint;
+  status: OfferStatus;
 }
 
-export type TxStatus = 'idle' | 'building' | 'signing' | 'submitting' | 'polling' | 'success' | 'error';
-
-export interface TxState {
-  status: TxStatus;
-  hash?: string;
-  error?: string;
+export interface UserVault {
+  user: string;
+  balance: bigint;
 }
 
-// ── Tier metadata ─────────────────────────────────────────────────────────────
+export const BOT_TIER_NAMES: Record<BotTier, string> = {
+  Basic: "Basic",
+  Bronze: "Bronze",
+  Silver: "Silver",
+  Gold: "Gold",
+  Diamond: "Diamond",
+};
 
-export interface TierMeta {
+export const BOT_TIER_COLORS: Record<BotTier, string> = {
+  Basic: "text-tier-basic",
+  Bronze: "text-tier-bronze",
+  Silver: "text-tier-silver",
+  Gold: "text-tier-gold",
+  Diamond: "text-tier-diamond",
+};
+
+export const BOT_TIER_BG_COLORS: Record<BotTier, string> = {
+  Basic: "bg-tier-basic/20",
+  Bronze: "bg-tier-bronze/20",
+  Silver: "bg-tier-silver/20",
+  Gold: "bg-tier-gold/20",
+  Diamond: "bg-tier-diamond/20",
+};
+export interface AccrualState {
+  last_claim_ts: bigint;
+  carry_points: bigint;
+  lifetime_points: bigint;
+  /** Combined accrual rate in points per hour, read from the user's bots. */
+  rate: bigint;
+  /** Ledger timestamp when accrual started for the user. */
+  started_at: bigint;
+  /** Sub-hour points remainder carried between claims (contract `leftover`, #1314). */
+  leftover?: bigint;
+}
+
+/** Marketplace sales statistics for one bot tier (#432). Amounts are base units. */
+export interface TierStats {
   tier: BotTier;
-  index: number;
-  label: string;
-  ratePerHour: number;
-  priceXlm: number;
+  volume: bigint;
+  sale_count: bigint;
+  last_sale_price: bigint;
+  /** Lowest active listing price; 0n when nothing is listed. */
+  floor_price: bigint;
+}
+
+/**
+ * Presentational tier fields only. Rates and prices are contract data, read
+ * from bot_nft by `useTiers` (#478) — never hardcode them here.
+ */
+export interface TierMeta {
   color: string;
-  bgGradient: string;
   emoji: string;
 }
 
 export const TIER_META: Record<BotTier, TierMeta> = {
-  Basic: {
-    tier: 'Basic',
-    index: 0,
-    label: 'Basic Bot',
-    ratePerHour: 1,
-    priceXlm: 0,
-    color: '#6B7280',
-    bgGradient: 'from-gray-700 to-gray-900',
-    emoji: '🤖',
-  },
-  Bronze: {
-    tier: 'Bronze',
-    index: 1,
-    label: 'Bronze Bot',
-    ratePerHour: 5,
-    priceXlm: 100,
-    color: '#CD7F32',
-    bgGradient: 'from-amber-800 to-amber-950',
-    emoji: '🥉',
-  },
-  Silver: {
-    tier: 'Silver',
-    index: 2,
-    label: 'Silver Bot',
-    ratePerHour: 25,
-    priceXlm: 500,
-    color: '#C0C0C0',
-    bgGradient: 'from-slate-400 to-slate-700',
-    emoji: '🥈',
-  },
-  Gold: {
-    tier: 'Gold',
-    index: 3,
-    label: 'Gold Bot',
-    ratePerHour: 100,
-    priceXlm: 2000,
-    color: '#FFD700',
-    bgGradient: 'from-yellow-500 to-yellow-800',
-    emoji: '🥇',
-  },
-  Diamond: {
-    tier: 'Diamond',
-    index: 4,
-    label: 'Diamond Bot',
-    ratePerHour: 500,
-    priceXlm: 10000,
-    color: '#B9F2FF',
-    bgGradient: 'from-cyan-300 to-blue-700',
-    emoji: '💎',
-  },
+  Basic: { color: "text-tier-basic", emoji: "🤖" },
+  Bronze: { color: "text-tier-bronze", emoji: "🥉" },
+  Silver: { color: "text-tier-silver", emoji: "🥈" },
+  Gold: { color: "text-tier-gold", emoji: "🥇" },
+  Diamond: { color: "text-tier-diamond", emoji: "💎" },
 };
 
+/** A tier's economics as reported by bot_nft `get_tier_info` (#478). */
+export interface TierInfo {
+  tier: BotTier;
+  /** Contract display name, e.g. "Gold Bot". */
+  name: string;
+  /** Accrual rate in points per hour (`BotTier::rate()`). */
+  rate: bigint;
+  /** Mint price in stroops (`BotTier::price()`). */
+  price: bigint;
+}
+
+/** Tiers in `BotTier` discriminant order (Basic = 0 … Diamond = 4). */
+export const TIER_ORDER: BotTier[] = ["Basic", "Bronze", "Silver", "Gold", "Diamond"];
+
 export function tierFromIndex(index: number): BotTier {
-  const tiers: BotTier[] = ['Basic', 'Bronze', 'Silver', 'Gold', 'Diamond'];
-  return tiers[index] ?? 'Basic';
+  return TIER_ORDER[Math.min(index, TIER_ORDER.length - 1)] ?? "Basic";
 }
 
-export function formatPoints(points: bigint | number): string {
-  const n = typeof points === 'bigint' ? Number(points) : points;
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
-  return n.toLocaleString();
+export function formatPoints(points: bigint): string {
+  // `Intl` formats a BigInt directly. Going through `Number` first would
+  // round away every digit past 2^53, so a large points balance would render
+  // a value the contract never held.
+  return points.toLocaleString("en-US");
 }
 
-export function xlmToStroops(xlm: number): bigint {
-  return BigInt(Math.round(xlm * 10_000_000));
-}
-
-export function stroopsToXlm(stroops: bigint): number {
-  return Number(stroops) / 10_000_000;
-}
