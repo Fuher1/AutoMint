@@ -776,6 +776,13 @@ export async function getTotalUsers(sourceAddress?: string): Promise<number> {
  * State-changing — returns an XDR for the wallet to sign.
  */
 export async function registerUser(userAddress: string, username: string): Promise<string> {
+  // Validate username before submitting to contract (#1454)
+  const { validateUsername } = await import('./validation');
+  const validation = validateUsername(username);
+  if (!validation.valid) {
+    throw new Error(`Invalid username: ${validation.error}`);
+  }
+  
   return buildTxXdr(
     CONTRACT_ADDRESSES.registry,
     "register",

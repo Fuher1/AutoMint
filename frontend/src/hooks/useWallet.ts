@@ -1,5 +1,5 @@
 'use client';
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { toast } from 'sonner';
 import { connectFreighter } from '@/lib/stellar';
 import { useWalletStore } from '@/store/walletStore';
@@ -31,6 +31,30 @@ export function useWallet() {
     store.disconnect();
     toast.info('Wallet disconnected.');
   }, [store]);
+
+  // Listen for Freighter account and network changes
+  useEffect(() => {
+    if (typeof window === 'undefined' || !store.publicKey) return;
+
+    const handleAccountChanged = () => {
+      toast.info('Wallet account changed. Please reconnect.', { duration: 5000 });
+      store.disconnect();
+    };
+
+    const handleNetworkChanged = () => {
+      toast.info('Network changed. Please reconnect your wallet.', { duration: 5000 });
+      store.disconnect();
+    };
+
+    // Freighter emits events when account or network changes
+    window.addEventListener('freighter:accountChanged', handleAccountChanged);
+    window.addEventListener('freighter:networkChanged', handleNetworkChanged);
+
+    return () => {
+      window.removeEventListener('freighter:accountChanged', handleAccountChanged);
+      window.removeEventListener('freighter:networkChanged', handleNetworkChanged);
+    };
+  }, [store, store.publicKey]);
 
   return {
     status: store.status,

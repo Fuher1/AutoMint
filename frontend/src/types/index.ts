@@ -1,6 +1,10 @@
 // ── Contract data types (matching Soroban contracttype structs) ───────────────
 
 export type BotTier = 'Basic' | 'Bronze' | 'Silver' | 'Gold' | 'Diamond';
+export type Tier = BotTier; // Alias for convenience
+
+// Tier order for indexing
+export const TIER_ORDER: readonly BotTier[] = ['Basic', 'Bronze', 'Silver', 'Gold', 'Diamond'] as const;
 
 export interface BotNFT {
   id: bigint;
@@ -31,9 +35,29 @@ export interface Listing {
   active: boolean;
 }
 
+// Alias for marketplace listings
+export type MarketplaceListing = Listing;
+
 export interface AccrualState {
   lastClaimTs: bigint;
   totalClaimedPoints: bigint;
+}
+
+// ── Tier information from contracts ───────────────────────────────────────────
+
+export interface TierInfo {
+  tier: BotTier;
+  name: string;
+  rate: bigint;
+  price: bigint;
+}
+
+export interface TierStats {
+  tier: BotTier;
+  volume: bigint;
+  sales: number;
+  lastPrice: bigint;
+  floor: bigint;
 }
 
 // ── UI state types ────────────────────────────────────────────────────────────

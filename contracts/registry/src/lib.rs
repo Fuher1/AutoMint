@@ -64,6 +64,11 @@ impl RegistryContract {
         if username.len() == 0 || username.len() > 32 {
             return Err(RegistryError::InvalidUsername);
         }
+        // Validate username contains only safe characters: a-z, 0-9, underscore
+        // Reject invisible/lookalike characters, control bytes, leading/trailing spaces
+        if !Self::is_valid_username(&username) {
+            return Err(RegistryError::InvalidUsername);
+        }
         let profile = UserProfile {
             address: user.clone(),
             username,
@@ -195,6 +200,28 @@ impl RegistryContract {
         env.storage().instance().get(&DataKey::TotalUsers).unwrap_or(0)
     }
 
+    /// Validates that username contains only safe characters: a-z, 0-9, underscore
+    /// Rejects leading/trailing spaces, control characters, zero-width, and non-ASCII
+    fn is_valid_username(username: &String) -> bool {
+        let bytes = username.to_bytes();
+        if bytes.len() == 0 {
+            return false;
+        }
+        // Check for leading/trailing spaces
+        if bytes.first() == Some(&b' ') || bytes.last() == Some(&b' ') {
+            return false;
+        }
+        // Validate each byte is a-z, 0-9, or underscore
+        for byte in bytes.iter() {
+            let b = byte;
+            let is_valid = (b >= b'a' && b <= b'z') || (b >= b'0' && b <= b'9') || b == b'_';
+            if !is_valid {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn admin(env: Env) -> Address {
         env.storage().instance().get(&DataKey::Admin).unwrap()
     }
@@ -319,5 +346,52 @@ mod test {
         assert_eq!(client.get_user(&user).unwrap().bot_count, 2);
         client.decrement_bot_count(&user);
         assert_eq!(client.get_user(&user).unwrap().bot_count, 1);
+    }
+
+    #[test]
+    fn test_username_validation_valid() {
+        let (env, _admin, client) = setup();
+        let user = Address::generate(&env);
+        // Valid usernames: lowercase, digits, underscore
+        client.register(&user, &String::from_str(&env, "alice"));
+        
+        let user2 = Address::generate(&env);
+        client.register(&user2, &String::from_str(&env, "user_123"));
+        
+        let user3 = Address::generate(&env);
+        client.register(&user3, &String::from_str(&env, "test123"));
+    }
+
+    #[test]
+    fn test_username_validation_uppercase_fails() {
+        let (env, _admin, client) = setup();
+        let user = Address::generate(&env);
+        assert!(client.try_register(&user, &String::from_str(&env, "Alice")).is_err());
+    }
+
+    #[test]
+    fn test_username_validation_spaces_fails() {
+        let (env, _admin, client) = setup();
+        let user = Address::generate(&env);
+        // Leading space
+        assert!(client.try_register(&user, &String::from_str(&env, " alice")).is_err());
+        // Trailing space
+        let user2 = Address::generate(&env);
+        assert!(client.try_register(&user2, &String::from_str(&env, "alice ")).is_err());
+        // Middle space
+        let user3 = Address::generate(&env);
+        assert!(client.try_register(&user3, &String::from_str(&env, "alice bob")).is_err());
+    }
+
+    #[test]
+    fn test_username_validation_special_chars_fails() {
+        let (env, _admin, client) = setup();
+        let user = Address::generate(&env);
+        // Special characters
+        assert!(client.try_register(&user, &String::from_str(&env, "alice!")).is_err());
+        let user2 = Address::generate(&env);
+        assert!(client.try_register(&user2, &String::from_str(&env, "user@example")).is_err());
+        let user3 = Address::generate(&env);
+        assert!(client.try_register(&user3, &String::from_str(&env, "test#123")).is_err());
     }
 }

@@ -13,6 +13,7 @@ import { CardSkeleton, BotCardSkeleton } from '@/components/ui/Skeleton';
 import { useMarketplace } from '@/hooks/useMarketplace';
 import { TIER_META } from '@/types';
 import type { BotNFT } from '@/types';
+import { validateUsername, sanitizeUsername } from '@/lib/validation';
 
 export default function DashboardPage() {
   const { isConnected, publicKey, connect, status } = useWallet();
@@ -23,7 +24,26 @@ export default function DashboardPage() {
 
   const { listBot, isListing } = useMarketplace(publicKey);
   const [username, setUsername] = useState('');
+  const [usernameError, setUsernameError] = useState<string | null>(null);
   const [listingBot, setListingBot] = useState<BotNFT | null>(null);
+
+  // Validate username on change
+  const handleUsernameChange = (value: string) => {
+    // Sanitize input in real-time
+    const sanitized = sanitizeUsername(value);
+    setUsername(sanitized);
+    
+    // Validate and show errors
+    if (sanitized.length > 0) {
+      const validation = validateUsername(sanitized);
+      setUsernameError(validation.valid ? null : validation.error || null);
+    } else {
+      setUsernameError(null);
+    }
+  };
+
+  // Check if registration button should be enabled
+  const canRegister = username.trim().length >= 3 && !usernameError && !isRegistering;
 
   // ── Not connected ──────────────────────────────────────────────────────────
   if (!isConnected) {
@@ -103,24 +123,31 @@ export default function DashboardPage() {
                   Pick a username to register on-chain and instantly start earning $AMT.
                 </p>
                 <div className="flex flex-col sm:flex-row gap-2">
-                  <input
-                    type="text"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value.slice(0, 32))}
-                    placeholder="Choose a username (max 32 chars)"
-                    className="flex-1 rounded-xl px-4 py-2.5 text-sm outline-none transition-all"
-                    style={{
-                      background: 'var(--card-2)',
-                      border: '1px solid var(--liner)',
-                      color: 'var(--text)',
-                    }}
-                    onFocus={(e) => (e.currentTarget.style.borderColor = 'var(--green)')}
-                    onBlur={(e) => (e.currentTarget.style.borderColor = 'var(--liner)')}
-                    onKeyDown={(e) => e.key === 'Enter' && username.trim() && !isRegistering && register(username.trim())}
-                  />
+                  <div className="flex-1">
+                    <input
+                      type="text"
+                      value={username}
+                      onChange={(e) => handleUsernameChange(e.target.value)}
+                      placeholder="Choose a username (3-20 chars)"
+                      className="w-full rounded-xl px-4 py-2.5 text-sm outline-none transition-all"
+                      style={{
+                        background: 'var(--card-2)',
+                        border: `1px solid ${usernameError ? 'var(--red)' : 'var(--liner)'}`,
+                        color: 'var(--text)',
+                      }}
+                      onFocus={(e) => !usernameError && (e.currentTarget.style.borderColor = 'var(--green)')}
+                      onBlur={(e) => (e.currentTarget.style.borderColor = usernameError ? 'var(--red)' : 'var(--liner)')}
+                      onKeyDown={(e) => e.key === 'Enter' && canRegister && register(username.trim())}
+                    />
+                    {usernameError && (
+                      <p className="text-xs mt-1" style={{ color: 'var(--red)' }}>
+                        {usernameError}
+                      </p>
+                    )}
+                  </div>
                   <button
-                    onClick={() => username.trim() && register(username.trim())}
-                    disabled={isRegistering || !username.trim()}
+                    onClick={() => canRegister && register(username.trim())}
+                    disabled={!canRegister}
                     className="btn-primary shrink-0"
                     style={{ whiteSpace: 'nowrap' }}
                   >
