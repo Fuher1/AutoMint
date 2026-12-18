@@ -5,7 +5,7 @@ use automint_common::accrual_math;
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
     contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, Address,
-    BytesN, Env, IntoVal, Val, Vec,
+    BytesN, Env, IntoVal, String, Val, Vec,
 };
 
 /// The one bot_nft entry point accrual calls. Declared locally rather than

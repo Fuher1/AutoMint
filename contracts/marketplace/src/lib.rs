@@ -121,6 +121,8 @@
 //!   Topics: ("sold", seller, buyer), Data: (listing_id, bot_id, price, currency)
 //! - `offer_acc`: Emitted when an offer is accepted.
 //!   Topics: ("offer_acc", seller, buyer), Data: (offer_id, bot_id, amount, currency)
+//! - `offer_ext`: Emitted when an offer's expiry is extended.
+//!   Topics: ("offer_ext", buyer, offer_id), Data: (old_expires_at, new_expires_at)
 //! - `cancel`: Emitted when a listing is cancelled.
 //!   Topics: ("cancel", seller, listing_id), Data: (bot_id, reason)
 //!   `reason` is `"seller"`, `"expired"`, or `"admin"`.
@@ -2623,6 +2625,62 @@ impl MarketplaceContract {
         env.events().publish(
             (symbol_short!("offer_dsm"), offer.buyer.clone(), offer_id),
             (offer.bot_id, offer.amount, caller),
+        );
+        Ok(())
+    }
+
+    /// Push offer `offer_id`'s deadline out to `new_expires_at` without
+    /// touching the escrow (#1604): the funds `make_offer` locked stay put and
+    /// only the deadline moves, so a maker never has to cancel and re-offer
+    /// (which would cost two escrow transfers and could lose the offer's
+    /// place in the bot's index).
+    ///
+    /// Only the offer's buyer may extend it, and only while it is `Active` and
+    /// unexpired. `new_expires_at` must be later than the current deadline and
+    /// no more than `MAX_OFFER_DURATION` seconds away.
+    pub fn extend_offer(
+        env: Env,
+        buyer: Address,
+        offer_id: u64,
+        new_expires_at: u64,
+    ) -> Result<(), MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+        let result = Self::extend_offer_inner(&env, buyer, offer_id, new_expires_at);
+        Self::clear_lock(&env);
+        result
+    }
+
+    fn extend_offer_inner(
+        env: &Env,
+        buyer: Address,
+        offer_id: u64,
+        new_expires_at: u64,
+    ) -> Result<(), MarketplaceError> {
+        buyer.require_auth();
+        Self::require_not_paused(env)?;
+        let mut offer = Self::read_offer(env, offer_id)?;
+        if offer.status != OfferStatus::Active {
+            return Err(MarketplaceError::OfferNotActive);
+        }
+        if offer.buyer != buyer {
+            return Err(MarketplaceError::NotOfferOwner);
+        }
+        let now = env.ledger().timestamp();
+        if now >= offer.expires_at {
+            return Err(MarketplaceError::OfferExpired);
+        }
+        // The new deadline must strictly extend the old one and still respect
+        // the cap on how long an offer may stay open. `new_expires_at` is
+        // therefore greater than `now`, so the subtraction cannot underflow.
+        if new_expires_at <= offer.expires_at || new_expires_at - now > MAX_OFFER_DURATION {
+            return Err(MarketplaceError::InvalidExpiry);
+        }
+        let old_expires_at = offer.expires_at;
+        offer.expires_at = new_expires_at;
+        Self::write_offer(env, &offer);
+        env.events().publish(
+            (symbol_short!("offer_ext"), offer.buyer.clone(), offer_id),
+            (old_expires_at, new_expires_at),
         );
         Ok(())
     }

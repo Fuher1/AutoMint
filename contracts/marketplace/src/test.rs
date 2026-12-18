@@ -12,7 +12,7 @@ use automint_registry::RegistryContractClient;
 use automint_testutils::{deploy_all, deploy_bot_nft_with_registry, register_user};
 use automint_token::AMTTokenClient;
 use soroban_sdk::{
-    testutils::{Address as _, Events},
+    testutils::{Address as _, Events, Ledger},
     Env, TryFromVal,
 };
 extern crate std;
@@ -1171,6 +1171,135 @@ fn test_fee_boundary_prices() {
     );
     let res = h.mkt.try_buy_bot(&buyer2, &l_big);
     assert_eq!(res, Err(Ok(MarketplaceError::Overflow)));
+}
+
+// ── #1607: fee rounding at 1 stroop, odd prices, and the price limit ─────
+
+/// The smallest tradeable unit is 1 stroop. The platform fee is floored, so
+/// `floor(1 * 250 / 10_000) == 0`: the buyer spends exactly 1 stroop and the
+/// seller receives all of it, with nothing left in the contract. The default
+/// per-currency floor (40) exists precisely to keep the fee >= 1 stroop, so
+/// the admin must lower it to 1 to reach this price.
+#[test]
+fn test_fee_rounding_at_one_stroop_rounds_fee_to_zero() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let price = 1_i128;
+
+    // Drop the floor to the single smallest unit.
+    h.mkt.set_min_price(&h.token.address, &price);
+    assert_eq!(h.mkt.get_min_price(&h.token.address), price);
+
+    let bot = h.bot.mint_basic(&seller);
+    let listing = h
+        .mkt
+        .list_bot(&seller, &bot, &price, &h.token.address, &604_800_u64);
+    h.token.mint(&buyer, &price);
+
+    let seller_before = h.token.balance(&seller);
+    let fees_before = h.mkt.fees_accrued(&h.token.address);
+    h.mkt.buy_bot(&buyer, &listing);
+
+    let fee = h.mkt.fees_accrued(&h.token.address) - fees_before;
+    let seller_gain = h.token.balance(&seller) - seller_before;
+    assert_eq!(fee, 0, "floor(1 * 250 / 10_000) rounds down to 0 stroops");
+    assert_eq!(seller_gain, price, "seller keeps the whole 1 stroop");
+    assert_eq!(h.token.balance(&buyer), 0, "buyer spends exactly price");
+    assert_eq!(
+        h.token.balance(&h.mkt.address),
+        0,
+        "no dust stranded in the contract"
+    );
+    assert_eq!(seller_gain + fee, price, "total conserved at 1 stroop");
+}
+
+/// Prices that are not a multiple of 10_000 leave a non-zero remainder in the
+/// fee decomposition. For each one the paid fee must equal the floored
+/// basis-points share of the price and the payout legs (seller + platform)
+/// must add back up to the price with no stroop lost or created.
+#[test]
+fn test_fee_rounding_odd_prices_floor_and_conserve_total() {
+    let h = setup();
+    let bps = h.mkt.config().fee_bps as i128;
+    // Each price has a non-zero `% 10_000`, exercising the remainder term.
+    let prices: [i128; 6] = [10_001, 12_345, 9_999, 40_001, 111_111, 9_876_543];
+
+    for price in prices {
+        let seller = Address::generate(&h.env);
+        let buyer = Address::generate(&h.env);
+        let bot = h.bot.mint_basic(&seller);
+        let listing = h
+            .mkt
+            .list_bot(&seller, &bot, &price, &h.token.address, &604_800_u64);
+        h.token.mint(&buyer, &price);
+
+        // Reference fee straight from the definition; safe here because these
+        // prices are small enough that `price * bps` cannot overflow.
+        let expected_fee = price * bps / 10_000;
+        let seller_before = h.token.balance(&seller);
+        let fees_before = h.mkt.fees_accrued(&h.token.address);
+
+        h.mkt.buy_bot(&buyer, &listing);
+
+        let fee = h.mkt.fees_accrued(&h.token.address) - fees_before;
+        let seller_gain = h.token.balance(&seller) - seller_before;
+        assert_eq!(fee, expected_fee, "fee rounding at price {}", price);
+        assert_eq!(
+            seller_gain,
+            price - expected_fee,
+            "seller payout at price {}",
+            price
+        );
+        assert_eq!(h.token.balance(&buyer), 0, "buyer spends exactly price");
+        assert_eq!(
+            seller_gain + fee,
+            price,
+            "total conserved at price {}",
+            price
+        );
+    }
+}
+
+/// `i128::MAX` is the largest representable price. With the whole/remainder
+/// fee decomposition `i128::MAX * 250` never actually overflows, so a funded
+/// buyer settles the trade: the fee is the floored 2.5% and the buyer, seller
+/// and platform legs reconcile to the full price.
+#[test]
+fn test_fee_rounding_at_max_price_conserves_total() {
+    let h = setup();
+    let price = i128::MAX;
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot = h.bot.mint_basic(&seller);
+    let listing = h
+        .mkt
+        .list_bot(&seller, &bot, &price, &h.token.address, &604_800_u64);
+    h.token.mint(&buyer, &price);
+
+    // Mirror the contract's decomposition: `price * 250` would overflow the
+    // test's own i128 arithmetic.
+    let expected_fee = (price / 10_000) * 250 + (price % 10_000) * 250 / 10_000;
+    let seller_before = h.token.balance(&seller);
+    let fees_before = h.mkt.fees_accrued(&h.token.address);
+
+    h.mkt.buy_bot(&buyer, &listing);
+
+    let fee = h.mkt.fees_accrued(&h.token.address) - fees_before;
+    let seller_gain = h.token.balance(&seller) - seller_before;
+    assert_eq!(fee, expected_fee, "fee rounding at the price limit");
+    assert_eq!(seller_gain, price - expected_fee, "seller payout at the limit");
+    assert_eq!(h.token.balance(&buyer), 0, "buyer spends exactly price");
+    assert_eq!(
+        h.token.balance(&h.mkt.address),
+        expected_fee,
+        "only the accrued fee remains in the contract"
+    );
+    assert_eq!(
+        seller_gain + fee,
+        price,
+        "no stroop lost or created at i128::MAX"
+    );
 }
 
 #[test]
@@ -3467,6 +3596,122 @@ mod offers_and_fees {
             h.mkt.try_accept_offer(&seller, &offer_id),
             Err(Ok(MarketplaceError::ContractPaused))
         );
+        h.mkt.cancel_offer(&buyer, &offer_id);
+        assert_eq!(h.token.balance(&buyer), PRICE);
+    }
+
+    // ---- extend_offer (#1604) ----
+
+    #[test]
+    fn extend_offer_pushes_the_deadline_and_leaves_escrow_intact() {
+        let h = setup();
+        let (_seller, buyer, bot_id, offer_id) = offer_setup(&h);
+        let original = h.mkt.get_offer(&offer_id).expires_at;
+        let escrow_before = h.token.balance(&h.mkt.address);
+
+        let new_expires = original + WEEK;
+        h.mkt.extend_offer(&buyer, &offer_id, &new_expires);
+
+        let offer = h.mkt.get_offer(&offer_id);
+        assert_eq!(offer.expires_at, new_expires, "deadline moved");
+        assert_eq!(offer.status, OfferStatus::Active, "still open");
+        // No funds moved: the escrow is exactly what make_offer locked.
+        assert_eq!(h.token.balance(&h.mkt.address), escrow_before);
+        assert_eq!(h.token.balance(&buyer), 0);
+        // The offer keeps its place in both indexes.
+        assert_eq!(h.mkt.get_offers_for_bot(&bot_id).len(), 1);
+        assert_eq!(h.mkt.get_offers_for_buyer(&buyer).len(), 1);
+        assert_eq!(last_event_topic(&h), symbol_short!("offer_ext"));
+    }
+
+    #[test]
+    fn extended_offer_stays_acceptable_past_its_original_expiry() {
+        let h = setup();
+        let (seller, buyer, bot_id, offer_id) = offer_setup(&h);
+        let original = h.mkt.get_offer(&offer_id).expires_at;
+
+        h.mkt.extend_offer(&buyer, &offer_id, &(original + WEEK));
+        // Move beyond the original deadline: unextended, this offer would now
+        // be expired and unacceptable.
+        advance(&h, DAY + 1);
+
+        h.mkt.accept_offer(&seller, &offer_id);
+        assert_eq!(h.bot.get_bot(&bot_id).owner, buyer);
+        assert_eq!(h.mkt.get_offer(&offer_id).status, OfferStatus::Accepted);
+    }
+
+    #[test]
+    fn extend_offer_rejects_third_parties_and_requires_buyer_auth() {
+        let h = setup();
+        let (_seller, buyer, _bot_id, offer_id) = offer_setup(&h);
+        let stranger = Address::generate(&h.env);
+        let new_expires = now(&h) + 2 * DAY;
+        assert_eq!(
+            h.mkt.try_extend_offer(&stranger, &offer_id, &new_expires),
+            Err(Ok(MarketplaceError::NotOfferOwner))
+        );
+        // The buyer's authorization is required even when the identity matches.
+        h.env.mock_auths(&[]);
+        assert!(h.mkt.try_extend_offer(&buyer, &offer_id, &new_expires).is_err());
+    }
+
+    #[test]
+    fn extend_offer_rejects_unknown_inactive_and_expired_offers() {
+        let h = setup();
+        let (_seller, buyer, _bot_id, offer_id) = offer_setup(&h);
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &999, &(now(&h) + 2 * DAY)),
+            Err(Ok(MarketplaceError::OfferNotFound))
+        );
+        // An expired offer is not revived by an extension.
+        advance(&h, DAY);
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &offer_id, &(now(&h) + DAY)),
+            Err(Ok(MarketplaceError::OfferExpired))
+        );
+        // A cancelled offer is no longer extendable.
+        h.mkt.cancel_offer(&buyer, &offer_id);
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &offer_id, &(now(&h) + DAY)),
+            Err(Ok(MarketplaceError::OfferNotActive))
+        );
+    }
+
+    #[test]
+    fn extend_offer_validates_the_new_deadline() {
+        let h = setup();
+        let (_seller, buyer, _bot_id, offer_id) = offer_setup(&h);
+        let original = h.mkt.get_offer(&offer_id).expires_at;
+        // The new deadline must strictly extend the old one.
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &offer_id, &original),
+            Err(Ok(MarketplaceError::InvalidExpiry))
+        );
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &offer_id, &(original - 1)),
+            Err(Ok(MarketplaceError::InvalidExpiry))
+        );
+        // Nor may it exceed the maximum offer lifetime.
+        assert_eq!(
+            h.mkt
+                .try_extend_offer(&buyer, &offer_id, &(now(&h) + MAX_OFFER_DURATION + 1)),
+            Err(Ok(MarketplaceError::InvalidExpiry))
+        );
+        // A rejected attempt leaves the offer untouched.
+        assert_eq!(h.mkt.get_offer(&offer_id).expires_at, original);
+    }
+
+    #[test]
+    fn extend_offer_is_blocked_while_paused_but_cancel_is_not() {
+        let h = setup();
+        let (_seller, buyer, _bot_id, offer_id) = offer_setup(&h);
+        let original = h.mkt.get_offer(&offer_id).expires_at;
+        h.mkt.pause();
+        assert_eq!(
+            h.mkt.try_extend_offer(&buyer, &offer_id, &(original + WEEK)),
+            Err(Ok(MarketplaceError::ContractPaused))
+        );
+        // The buyer can still exit and reclaim escrow while paused.
         h.mkt.cancel_offer(&buyer, &offer_id);
         assert_eq!(h.token.balance(&buyer), PRICE);
     }
