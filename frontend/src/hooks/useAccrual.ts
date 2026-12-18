@@ -124,12 +124,13 @@ export function useRegister() {
         }
       });
 
-      // Helper to execute a transaction and handle toast updates
+      // Helper to execute a transaction and handle toast/status updates.
       const executeStep = async (
         label: string,
         contractId: string,
         method: string,
-        args: any[]
+        args: any[],
+        txId: string
       ) => {
         return new Promise((resolve, reject) => {
           executeTransaction({
@@ -138,6 +139,7 @@ export function useRegister() {
             args,
             sourceAddress: publicKey,
             onStatus: (status: TransactionStatus) => {
+              trackStatus(txId, label, status);
               switch (status.stage) {
                 case "building":
                   toast.loading(`${label}: Building transaction...`, { id: label });
@@ -191,6 +193,7 @@ export function useRegister() {
       for (const step of remaining) {
         const stepIndex = REGISTER_STEPS.findIndex((s) => s.id === step.id);
         setProgress({ stepIndex, step: step.id });
+        const txId = newTxId(`register-${step.id}`);
 
         switch (step.id) {
           case "register":
@@ -201,7 +204,8 @@ export function useRegister() {
               [
                 nativeToScVal(publicKey, { type: "address" }),
                 nativeToScVal(username, { type: "string" }),
-              ]
+              ],
+              txId
             );
             break;
           case "mint":
@@ -209,7 +213,8 @@ export function useRegister() {
               step.label,
               BOT_NFT_CONTRACT_ID,
               "mint_basic",
-              [nativeToScVal(publicKey, { type: "address" })]
+              [nativeToScVal(publicKey, { type: "address" })],
+              txId
             );
             break;
           case "accrual":
@@ -218,7 +223,8 @@ export function useRegister() {
               ACCRUAL_CONTRACT_ID,
               "start_accrual",
               // The contract derives the rate from the user's bots (#319).
-              [nativeToScVal(publicKey, { type: "address" })]
+              [nativeToScVal(publicKey, { type: "address" })],
+              txId
             );
             break;
         }
@@ -494,6 +500,7 @@ export function useClaim() {
         id: "claim",
         label: "claim",
         successMessage: "Points claimed successfully!",
+        onStatus: (s) => trackStatus(txId, "Claim", s),
       });
       trackStatus(txId, "Claim", status);
       return status;

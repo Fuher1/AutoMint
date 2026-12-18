@@ -1,5 +1,6 @@
 "use client";
 
+import { useEffect } from "react";
 import { create } from "zustand";
 import clsx from "clsx";
 import { Loader2, CheckCircle2, XCircle, ExternalLink, X } from "lucide-react";
@@ -78,11 +79,19 @@ function truncateHash(hash: string): string {
   return hash.length > 12 ? `${hash.slice(0, 8)}…${hash.slice(-4)}` : hash;
 }
 
+const SUCCESS_DISMISS_MS = 4000;
+
 export function TxStatusRow({ entry }: { entry: TxEntry }) {
   const { status, label, id } = entry;
   const meta = STAGE_META[status.stage];
   const dismiss = useTxStatusStore((s) => s.dismiss);
   const classified = status.stage === "error" && status.error ? classifyError(status.error) : null;
+
+  useEffect(() => {
+    if (status.stage !== "success") return;
+    const timer = setTimeout(() => dismiss(id), SUCCESS_DISMISS_MS);
+    return () => clearTimeout(timer);
+  }, [status.stage, dismiss, id]);
 
   return (
     <div

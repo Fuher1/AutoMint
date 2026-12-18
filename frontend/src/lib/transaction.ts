@@ -635,6 +635,7 @@ export interface RunTxWithToastsParams {
   id: string;
   label: string;
   successMessage?: string;
+  onStatus?: (status: TransactionStatus) => void;
 }
 
 /**
@@ -655,7 +656,7 @@ export interface RunTxWithToastsParams {
  * @throws when the transaction fails (error toast is shown by onError)
  */
 export function runTxWithToasts(params: RunTxWithToastsParams): Promise<TransactionStatus> {
-  const { contractId, method, args, sourceAddress, id, label, successMessage } = params;
+  const { contractId, method, args, sourceAddress, id, label, successMessage, onStatus } = params;
 
   return new Promise((resolve, reject) => {
     executeTransaction({
@@ -664,6 +665,7 @@ export function runTxWithToasts(params: RunTxWithToastsParams): Promise<Transact
       args,
       sourceAddress,
       onStatus: (status: TransactionStatus) => {
+        onStatus?.(status);
         switch (status.stage) {
           case "building":
           case "simulating":
