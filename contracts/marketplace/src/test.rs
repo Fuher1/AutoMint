@@ -4152,3 +4152,1186 @@ mod listing_expiry {
         assert_eq!(h.mkt.get_user_active_listing_count(&seller), 0);
     }
 }
+
+// ── #1600 batch_list ─────────────────────────────────────────────────────────
+
+#[test]
+fn batch_list_succeeds_and_returns_ids_in_input_order() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot1 = h.bot.mint_basic(&seller);
+    let bot2 = h.bot.admin_mint(&seller, &BotTier::Bronze);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id: bot1,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+        super::ListRequest {
+            bot_id: bot2,
+            price: 200_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    let ids = h.mkt.batch_list(&seller, &requests);
+    assert_eq!(ids.len(), 2);
+
+    let id0 = ids.get(0).unwrap();
+    let id1 = ids.get(1).unwrap();
+    // IDs are sequential, assigned in input order.
+    assert_eq!(id1, id0 + 1);
+
+    // Both bots are escrowed in the marketplace.
+    assert_eq!(h.bot.get_bot(&bot1).owner, h.mkt.address);
+    assert_eq!(h.bot.get_bot(&bot2).owner, h.mkt.address);
+
+    // Both listings are recorded correctly.
+    let l0 = h.mkt.get_listing(&id0);
+    assert_eq!(l0.seller, seller);
+    assert_eq!(l0.bot_id, bot1);
+    assert_eq!(l0.price, 100_0000000_i128);
+    assert!(l0.active);
+
+    let l1 = h.mkt.get_listing(&id1);
+    assert_eq!(l1.seller, seller);
+    assert_eq!(l1.bot_id, bot2);
+    assert_eq!(l1.price, 200_0000000_i128);
+    assert!(l1.active);
+
+    // Both appear in the active listing index.
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 2);
+    // Seller history and active count are updated.
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), 2);
+    assert_eq!(h.mkt.get_user_listings(&seller).len(), 2);
+}
+
+#[test]
+fn batch_list_empty_vec_is_a_no_op() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let empty: soroban_sdk::Vec<super::ListRequest> = soroban_sdk::vec![&h.env];
+    let ids = h.mkt.batch_list(&seller, &empty);
+    assert_eq!(ids.len(), 0);
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 0);
+}
+
+#[test]
+fn batch_list_too_large_rejects_before_any_state_change() {
+    let h = setup();
+    h.env.budget().reset_unlimited();
+    let seller = Address::generate(&h.env);
+
+    // Build MAX_BATCH_LIST + 1 requests; bots are minted across tiers to stay
+    // within the per-tier cap.
+    let n = (super::MAX_BATCH_LIST + 1) as usize;
+    let mut requests: soroban_sdk::Vec<super::ListRequest> = soroban_sdk::vec![&h.env];
+    for i in 0..n {
+        let tier = TIERS[i % TIERS.len()];
+        let bot_id = h.bot.admin_mint(&seller, &tier);
+        requests.push_back(super::ListRequest {
+            bot_id,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        });
+    }
+
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::BatchTooLarge))
+    );
+    // No bots were escrowed.
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 0);
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), 0);
+}
+
+#[test]
+fn batch_list_rollback_on_mid_batch_failure_leaves_no_escrow() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let stranger = Address::generate(&h.env);
+    let bot1 = h.bot.mint_basic(&seller);
+    // bot2 belongs to stranger — the second item will fail with NotBotOwner.
+    let bot2 = h.bot.mint_basic(&stranger);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id: bot1,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+        super::ListRequest {
+            bot_id: bot2,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::NotBotOwner))
+    );
+
+    // Soroban rolled back the successful first escrow — bot1 is still with seller.
+    assert_eq!(h.bot.get_bot(&bot1).owner, seller);
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 0);
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), 0);
+    // next_listing_id is unchanged — the counter was rolled back too.
+    assert_eq!(h.mkt.next_listing_id(), 1);
+}
+
+#[test]
+fn batch_list_paused_contract_fails_with_contract_paused() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    h.mkt.pause();
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::ContractPaused))
+    );
+    // The bot was not escrowed.
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+}
+
+#[test]
+fn batch_list_respects_per_seller_cap() {
+    let h = setup();
+    h.env.budget().reset_unlimited();
+    let seller = Address::generate(&h.env);
+    let cap = h.mkt.get_listing_cap(); // default 50
+
+    // Fill the seller up to the cap with single list_bot calls.
+    for i in 0..cap {
+        let tier = TIERS[(i as usize) % TIERS.len()];
+        let bot_id = h.bot.admin_mint(&seller, &tier);
+        h.mkt.list_bot(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &h.token.address,
+            &604_800_u64,
+        );
+    }
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), cap);
+
+    // A batch of even one more should be rejected.
+    let extra_bot = h.bot.admin_mint(&seller, &BotTier::Basic);
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id: extra_bot,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::TooManyListings))
+    );
+    assert_eq!(h.bot.get_bot(&extra_bot).owner, seller);
+}
+
+#[test]
+fn batch_list_zero_price_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id,
+            price: 0,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::InvalidPrice))
+    );
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+}
+
+#[test]
+fn batch_list_bad_duration_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id,
+            price: 100_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 0, // below 1-day minimum
+        },
+    ];
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::InvalidExpiry))
+    );
+}
+
+#[test]
+fn batch_list_unsupported_currency_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let bad_currency = Address::generate(&h.env);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id,
+            price: 100_0000000_i128,
+            currency: bad_currency,
+            duration_secs: 604_800_u64,
+        },
+    ];
+    assert_eq!(
+        h.mkt.try_batch_list(&seller, &requests),
+        Err(Ok(MarketplaceError::UnsupportedCurrency))
+    );
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+}
+
+#[test]
+fn batch_list_next_listing_id_is_contiguous_with_prior_single_listings() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+
+    // Create one listing individually first.
+    let solo_bot = h.bot.mint_basic(&seller);
+    let solo_id = h.mkt.list_bot(
+        &seller,
+        &solo_bot,
+        &100_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+    );
+    assert_eq!(solo_id, 1);
+
+    // Now batch-list two more.
+    let bot2 = h.bot.admin_mint(&seller, &BotTier::Bronze);
+    let bot3 = h.bot.admin_mint(&seller, &BotTier::Silver);
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id: bot2,
+            price: 200_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+        super::ListRequest {
+            bot_id: bot3,
+            price: 300_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    let ids = h.mkt.batch_list(&seller, &requests);
+    assert_eq!(ids.get(0).unwrap(), 2);
+    assert_eq!(ids.get(1).unwrap(), 3);
+    // next_listing_id should now point to 4.
+    assert_eq!(h.mkt.next_listing_id(), 4);
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 3);
+}
+
+#[test]
+fn batch_list_floor_price_updated_correctly() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot1 = h.bot.mint_basic(&seller);
+    let bot2 = h.bot.admin_mint(&seller, &BotTier::Basic);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id: bot2,
+            price: 200_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+        super::ListRequest {
+            bot_id: bot1,
+            price: 100_0000000_i128, // cheaper — should become floor
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    h.mkt.batch_list(&seller, &requests);
+
+    // The floor should reflect the cheapest listing in the batch.
+    assert_eq!(h.mkt.floor_price(&MktBotTier::Basic), 100_0000000_i128);
+}
+
+#[test]
+fn batch_list_single_bot_behaves_identically_to_list_bot() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let requests = soroban_sdk::vec![
+        &h.env,
+        super::ListRequest {
+            bot_id,
+            price: 50_0000000_i128,
+            currency: h.token.address.clone(),
+            duration_secs: 604_800_u64,
+        },
+    ];
+    let ids = h.mkt.batch_list(&seller, &requests);
+    assert_eq!(ids.len(), 1);
+    let listing_id = ids.get(0).unwrap();
+    assert_eq!(listing_id, 1);
+
+    let listing = h.mkt.get_listing(&listing_id);
+    assert_eq!(listing.seller, seller);
+    assert_eq!(listing.bot_id, bot_id);
+    assert_eq!(listing.price, 50_0000000_i128);
+    assert_eq!(listing.currency, h.token.address);
+    assert!(listing.active);
+    assert_eq!(h.bot.get_bot(&bot_id).owner, h.mkt.address);
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), 1);
+}
+
+// ── #1601 list_bot_private (reserved-buyer listings) ─────────────────────────
+
+#[test]
+fn private_listing_escrows_bot_and_records_reserved_buyer() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let listing_id = h.mkt.list_bot_private(
+        &seller,
+        &bot_id,
+        &100_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+    assert_eq!(listing_id, 1);
+
+    // Bot is escrowed in marketplace.
+    assert_eq!(h.bot.get_bot(&bot_id).owner, h.mkt.address);
+
+    // Listing has correct reserved_buyer.
+    let listing = h.mkt.get_listing(&listing_id);
+    assert_eq!(listing.seller, seller);
+    assert_eq!(listing.bot_id, bot_id);
+    assert_eq!(listing.price, 100_0000000_i128);
+    assert!(listing.active);
+    assert_eq!(listing.reserved_buyer, Some(buyer));
+}
+
+#[test]
+fn private_listing_reserved_buyer_can_purchase() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let price = 100_0000000_i128;
+    h.token.mint(&buyer, &price);
+
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h.mkt.list_bot_private(
+        &seller,
+        &bot_id,
+        &price,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+
+    // The reserved buyer should be able to purchase normally.
+    h.mkt.buy_bot(&buyer, &listing_id);
+
+    assert_eq!(h.bot.get_bot(&bot_id).owner, buyer);
+    let listing = h.mkt.get_listing(&listing_id);
+    assert!(!listing.active);
+}
+
+#[test]
+fn private_listing_stranger_gets_not_reserved_buyer() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let stranger = Address::generate(&h.env);
+    let price = 100_0000000_i128;
+    h.token.mint(&stranger, &price);
+
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h.mkt.list_bot_private(
+        &seller,
+        &bot_id,
+        &price,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+
+    assert_eq!(
+        h.mkt.try_buy_bot(&stranger, &listing_id),
+        Err(Ok(MarketplaceError::NotReservedBuyer))
+    );
+    // Bot remains escrowed; listing is still active.
+    assert_eq!(h.bot.get_bot(&bot_id).owner, h.mkt.address);
+    assert!(h.mkt.get_listing(&listing_id).active);
+}
+
+#[test]
+fn private_listing_seller_as_reserved_buyer_fails_with_self_purchase() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &h.token.address,
+            &604_800_u64,
+            &seller, // seller == reserved_buyer
+        ),
+        Err(Ok(MarketplaceError::SelfPurchase))
+    );
+    // Bot was not escrowed.
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+}
+
+#[test]
+fn private_listing_seller_cannot_buy_own_listing() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let price = 100_0000000_i128;
+    h.token.mint(&seller, &price);
+
+    let bot_id = h.bot.mint_basic(&seller);
+    let listing_id = h.mkt.list_bot_private(
+        &seller,
+        &bot_id,
+        &price,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+
+    // SelfPurchase takes priority over NotReservedBuyer.
+    assert_eq!(
+        h.mkt.try_buy_bot(&seller, &listing_id),
+        Err(Ok(MarketplaceError::SelfPurchase))
+    );
+}
+
+#[test]
+fn private_listing_cancel_returns_bot_to_seller() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let listing_id = h.mkt.list_bot_private(
+        &seller,
+        &bot_id,
+        &100_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+
+    h.mkt.cancel_listing(&seller, &listing_id);
+
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+    assert!(!h.mkt.get_listing(&listing_id).active);
+}
+
+#[test]
+fn private_listing_paused_contract_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    h.mkt.pause();
+
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &h.token.address,
+            &604_800_u64,
+            &buyer,
+        ),
+        Err(Ok(MarketplaceError::ContractPaused))
+    );
+    assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+}
+
+#[test]
+fn private_listing_zero_price_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &bot_id,
+            &0_i128,
+            &h.token.address,
+            &604_800_u64,
+            &buyer,
+        ),
+        Err(Ok(MarketplaceError::InvalidPrice))
+    );
+}
+
+#[test]
+fn private_listing_bad_duration_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &h.token.address,
+            &0_u64, // below minimum
+            &buyer,
+        ),
+        Err(Ok(MarketplaceError::InvalidExpiry))
+    );
+}
+
+#[test]
+fn private_listing_unsupported_currency_fails() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+    let bad_currency = Address::generate(&h.env);
+
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &bad_currency,
+            &604_800_u64,
+            &buyer,
+        ),
+        Err(Ok(MarketplaceError::UnsupportedCurrency))
+    );
+}
+
+#[test]
+fn private_listing_respects_per_seller_cap() {
+    let h = setup();
+    h.env.budget().reset_unlimited();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+    let cap = h.mkt.get_listing_cap();
+
+    for i in 0..cap {
+        let tier = TIERS[(i as usize) % TIERS.len()];
+        let bot_id = h.bot.admin_mint(&seller, &tier);
+        h.mkt.list_bot(
+            &seller,
+            &bot_id,
+            &100_0000000_i128,
+            &h.token.address,
+            &604_800_u64,
+        );
+    }
+
+    let extra = h.bot.admin_mint(&seller, &BotTier::Basic);
+    assert_eq!(
+        h.mkt.try_list_bot_private(
+            &seller,
+            &extra,
+            &100_0000000_i128,
+            &h.token.address,
+            &604_800_u64,
+            &buyer,
+        ),
+        Err(Ok(MarketplaceError::TooManyListings))
+    );
+}
+
+#[test]
+fn public_listing_reserved_buyer_field_is_none() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let bot_id = h.bot.mint_basic(&seller);
+
+    let listing_id = h.mkt.list_bot(
+        &seller,
+        &bot_id,
+        &100_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+    );
+
+    assert_eq!(h.mkt.get_listing(&listing_id).reserved_buyer, None);
+}
+
+#[test]
+fn private_listing_ids_are_sequential_with_public_listings() {
+    let h = setup();
+    let seller = Address::generate(&h.env);
+    let buyer = Address::generate(&h.env);
+
+    let bot1 = h.bot.mint_basic(&seller);
+    let pub_id = h.mkt.list_bot(
+        &seller,
+        &bot1,
+        &100_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+    );
+
+    let bot2 = h.bot.admin_mint(&seller, &BotTier::Bronze);
+    let priv_id = h.mkt.list_bot_private(
+        &seller,
+        &bot2,
+        &200_0000000_i128,
+        &h.token.address,
+        &604_800_u64,
+        &buyer,
+    );
+
+    assert_eq!(pub_id, 1);
+    assert_eq!(priv_id, 2);
+    assert_eq!(h.mkt.get_active_listings(&0, &100).0.len(), 2);
+    assert_eq!(h.mkt.get_user_active_listing_count(&seller), 2);
+}
+
+// ── #1602 auction listings ────────────────────────────────────────────────────
+
+mod auction_tests {
+    use super::*;
+    use super::super::{AuctionStatus, MarketplaceError, MarketplaceContract};
+
+    const RESERVE: i128 = 100_0000000_i128;
+    const INCREMENT: i128 = 10_0000000_i128;
+    const ONE_HOUR: u64 = 3_600;
+    const ONE_DAY: u64 = 86_400;
+
+    fn advance_time(h: &Harness, secs: u64) {
+        h.env.ledger().with_mut(|li| li.timestamp += secs);
+    }
+
+    // ── create_auction ────────────────────────────────────────────────────
+
+    #[test]
+    fn create_auction_escrows_bot_and_returns_id() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+
+        let auction_id = h.mkt.create_auction(
+            &seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY,
+        );
+        assert_eq!(auction_id, 1);
+
+        // Bot is in marketplace escrow.
+        assert_eq!(h.bot.get_bot(&bot_id).owner, h.mkt.address);
+
+        let a = h.mkt.get_auction(&auction_id);
+        assert_eq!(a.seller, seller);
+        assert_eq!(a.bot_id, bot_id);
+        assert_eq!(a.reserve_price, RESERVE);
+        assert_eq!(a.min_increment, INCREMENT);
+        assert_eq!(a.highest_bid, 0);
+        assert_eq!(a.highest_bidder, None);
+        assert_eq!(a.status, AuctionStatus::Active);
+    }
+
+    #[test]
+    fn create_auction_zero_reserve_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &0, &h.token.address, &INCREMENT, &ONE_DAY),
+            Err(Ok(MarketplaceError::InvalidPrice))
+        );
+    }
+
+    #[test]
+    fn create_auction_zero_increment_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &0, &ONE_DAY),
+            Err(Ok(MarketplaceError::InvalidAmount))
+        );
+    }
+
+    #[test]
+    fn create_auction_duration_too_short_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        // 1 second is below the 1-hour minimum.
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &1),
+            Err(Ok(MarketplaceError::InvalidExpiry))
+        );
+    }
+
+    #[test]
+    fn create_auction_duration_too_long_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let too_long = super::super::MAX_AUCTION_DURATION + 1;
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &too_long),
+            Err(Ok(MarketplaceError::InvalidExpiry))
+        );
+    }
+
+    #[test]
+    fn create_auction_unsupported_currency_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let bad = Address::generate(&h.env);
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &RESERVE, &bad, &INCREMENT, &ONE_DAY),
+            Err(Ok(MarketplaceError::UnsupportedCurrency))
+        );
+    }
+
+    #[test]
+    fn create_auction_paused_fails() {
+        let h = setup();
+        h.mkt.pause();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        assert_eq!(
+            h.mkt.try_create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY),
+            Err(Ok(MarketplaceError::ContractPaused))
+        );
+        // Bot not escrowed.
+        assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+    }
+
+    #[test]
+    fn create_auction_not_bot_owner_fails() {
+        let h = setup();
+        let owner = Address::generate(&h.env);
+        let stranger = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&owner);
+        assert_eq!(
+            h.mkt.try_create_auction(&stranger, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY),
+            Err(Ok(MarketplaceError::NotBotOwner))
+        );
+    }
+
+    #[test]
+    fn next_auction_id_starts_at_one_and_increments() {
+        let h = setup();
+        assert_eq!(h.mkt.next_auction_id(), 1);
+        let seller = Address::generate(&h.env);
+        let b1 = h.bot.mint_basic(&seller);
+        h.mkt.create_auction(&seller, &b1, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+        assert_eq!(h.mkt.next_auction_id(), 2);
+        let b2 = h.bot.admin_mint(&seller, &BotTier::Bronze);
+        h.mkt.create_auction(&seller, &b2, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+        assert_eq!(h.mkt.next_auction_id(), 3);
+    }
+
+    // ── place_bid ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn first_bid_at_reserve_price_succeeds() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+
+        let a = h.mkt.get_auction(&aid);
+        assert_eq!(a.highest_bidder, Some(bidder.clone()));
+        assert_eq!(a.highest_bid, RESERVE);
+        // Funds are in the marketplace.
+        assert_eq!(h.token.balance(&h.mkt.address), RESERVE);
+        assert_eq!(h.token.balance(&bidder), 0);
+    }
+
+    #[test]
+    fn bid_below_reserve_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        assert_eq!(
+            h.mkt.try_place_bid(&bidder, &aid, &(RESERVE - 1)),
+            Err(Ok(MarketplaceError::BidTooLow))
+        );
+        assert_eq!(h.token.balance(&bidder), RESERVE); // unchanged
+    }
+
+    #[test]
+    fn second_bid_must_clear_min_increment() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder1 = Address::generate(&h.env);
+        let bidder2 = Address::generate(&h.env);
+        h.token.mint(&bidder1, &RESERVE);
+        h.token.mint(&bidder2, &(RESERVE + INCREMENT * 2));
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.place_bid(&bidder1, &aid, &RESERVE);
+
+        // Exactly reserve + increment is accepted.
+        let next = RESERVE + INCREMENT;
+        h.mkt.place_bid(&bidder2, &aid, &next);
+
+        let a = h.mkt.get_auction(&aid);
+        assert_eq!(a.highest_bidder, Some(bidder2.clone()));
+        assert_eq!(a.highest_bid, next);
+        // bidder1 was refunded.
+        assert_eq!(h.token.balance(&bidder1), RESERVE);
+        // bidder2's funds are in escrow.
+        assert_eq!(h.token.balance(&bidder2), INCREMENT);
+    }
+
+    #[test]
+    fn bid_below_increment_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder1 = Address::generate(&h.env);
+        let bidder2 = Address::generate(&h.env);
+        h.token.mint(&bidder1, &RESERVE);
+        h.token.mint(&bidder2, &(RESERVE * 2));
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.place_bid(&bidder1, &aid, &RESERVE);
+
+        // One base unit short of reserve + increment.
+        assert_eq!(
+            h.mkt.try_place_bid(&bidder2, &aid, &(RESERVE + INCREMENT - 1)),
+            Err(Ok(MarketplaceError::BidTooLow))
+        );
+        // bidder2 funds untouched.
+        assert_eq!(h.token.balance(&bidder2), RESERVE * 2);
+    }
+
+    #[test]
+    fn seller_cannot_bid_on_own_auction() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        h.token.mint(&seller, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        assert_eq!(
+            h.mkt.try_place_bid(&seller, &aid, &RESERVE),
+            Err(Ok(MarketplaceError::SelfPurchase))
+        );
+    }
+
+    #[test]
+    fn bid_after_auction_end_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+
+        advance_time(&h, ONE_HOUR); // exactly at ends_at → closed
+        assert_eq!(
+            h.mkt.try_place_bid(&bidder, &aid, &RESERVE),
+            Err(Ok(MarketplaceError::AuctionEnded))
+        );
+    }
+
+    #[test]
+    fn bid_on_paused_contract_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.pause();
+        assert_eq!(
+            h.mkt.try_place_bid(&bidder, &aid, &RESERVE),
+            Err(Ok(MarketplaceError::ContractPaused))
+        );
+    }
+
+    // ── settle_auction ────────────────────────────────────────────────────
+
+    #[test]
+    fn settle_with_winning_bid_transfers_bot_and_pays_seller() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+        advance_time(&h, ONE_DAY); // past ends_at
+
+        let seller_before = h.token.balance(&seller);
+        h.mkt.settle_auction(&aid);
+
+        // Bot belongs to bidder.
+        assert_eq!(h.bot.get_bot(&bot_id).owner, bidder);
+
+        // 2.5% fee on RESERVE.
+        let fee = RESERVE * 250 / 10_000;
+        assert_eq!(h.token.balance(&seller), seller_before + RESERVE - fee);
+        assert_eq!(h.mkt.fees_accrued(&h.token.address), fee);
+
+        let a = h.mkt.get_auction(&aid);
+        assert_eq!(a.status, AuctionStatus::Settled);
+    }
+
+    #[test]
+    fn settle_with_no_bids_returns_bot_to_seller() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+
+        advance_time(&h, ONE_HOUR);
+        h.mkt.settle_auction(&aid);
+
+        assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+        assert_eq!(h.mkt.get_auction(&aid).status, AuctionStatus::Settled);
+    }
+
+    #[test]
+    fn settle_before_end_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        assert_eq!(
+            h.mkt.try_settle_auction(&aid),
+            Err(Ok(MarketplaceError::AuctionNotEnded))
+        );
+    }
+
+    #[test]
+    fn settle_twice_fails_with_auction_not_active() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+
+        advance_time(&h, ONE_HOUR);
+        h.mkt.settle_auction(&aid);
+        assert_eq!(
+            h.mkt.try_settle_auction(&aid),
+            Err(Ok(MarketplaceError::AuctionNotActive))
+        );
+    }
+
+    #[test]
+    fn settle_is_permissionless() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        let anyone = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+        advance_time(&h, ONE_HOUR);
+
+        // A third party (not seller or bidder) may settle.
+        h.env.mock_all_auths();
+        h.mkt.settle_auction(&aid);
+        let _ = anyone; // used only to show intent; no auth needed
+        assert_eq!(h.mkt.get_auction(&aid).status, AuctionStatus::Settled);
+    }
+
+    #[test]
+    fn settle_records_tier_stats() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+        advance_time(&h, ONE_HOUR);
+        h.mkt.settle_auction(&aid);
+
+        let stats = h.mkt.tier_stats(&MktBotTier::Basic);
+        assert_eq!(stats.sale_count, 1);
+        assert_eq!(stats.volume, RESERVE);
+        assert_eq!(stats.last_sale_price, RESERVE);
+    }
+
+    // ── cancel_auction ────────────────────────────────────────────────────
+
+    #[test]
+    fn seller_can_cancel_before_any_bids() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.cancel_auction(&seller, &aid);
+
+        assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+        assert_eq!(h.mkt.get_auction(&aid).status, AuctionStatus::Cancelled);
+    }
+
+    #[test]
+    fn seller_cannot_cancel_after_bid_placed() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+
+        assert_eq!(
+            h.mkt.try_cancel_auction(&seller, &aid),
+            Err(Ok(MarketplaceError::AuctionHasBids))
+        );
+        // Bidder's funds still in escrow, bot still escrowed.
+        assert_eq!(h.token.balance(&bidder), 0);
+        assert_eq!(h.bot.get_bot(&bot_id).owner, h.mkt.address);
+    }
+
+    #[test]
+    fn admin_can_cancel_with_bid_outstanding_and_refunds_bidder() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bidder = Address::generate(&h.env);
+        h.token.mint(&bidder, &RESERVE);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+        h.mkt.place_bid(&bidder, &aid, &RESERVE);
+
+        h.mkt.cancel_auction(&h.admin, &aid);
+
+        // Bidder refunded in full.
+        assert_eq!(h.token.balance(&bidder), RESERVE);
+        // Bot returned to seller.
+        assert_eq!(h.bot.get_bot(&bot_id).owner, seller);
+        assert_eq!(h.mkt.get_auction(&aid).status, AuctionStatus::Cancelled);
+    }
+
+    #[test]
+    fn stranger_cannot_cancel() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let stranger = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        assert_eq!(
+            h.mkt.try_cancel_auction(&stranger, &aid),
+            Err(Ok(MarketplaceError::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn cancel_already_settled_auction_fails() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_HOUR);
+
+        advance_time(&h, ONE_HOUR);
+        h.mkt.settle_auction(&aid);
+
+        assert_eq!(
+            h.mkt.try_cancel_auction(&seller, &aid),
+            Err(Ok(MarketplaceError::AuctionNotActive))
+        );
+    }
+
+    // ── get_auction ───────────────────────────────────────────────────────
+
+    #[test]
+    fn get_auction_not_found_returns_error() {
+        let h = setup();
+        assert_eq!(
+            h.mkt.try_get_auction(&999),
+            Err(Ok(MarketplaceError::AuctionNotFound))
+        );
+    }
+
+    #[test]
+    fn multiple_bids_only_escrow_the_latest() {
+        let h = setup();
+        let seller = Address::generate(&h.env);
+        let b1 = Address::generate(&h.env);
+        let b2 = Address::generate(&h.env);
+        let b3 = Address::generate(&h.env);
+        h.token.mint(&b1, &RESERVE);
+        h.token.mint(&b2, &(RESERVE + INCREMENT));
+        h.token.mint(&b3, &(RESERVE + INCREMENT * 2));
+
+        let bot_id = h.bot.mint_basic(&seller);
+        let aid = h.mkt.create_auction(&seller, &bot_id, &RESERVE, &h.token.address, &INCREMENT, &ONE_DAY);
+
+        h.mkt.place_bid(&b1, &aid, &RESERVE);
+        h.mkt.place_bid(&b2, &aid, &(RESERVE + INCREMENT));
+        h.mkt.place_bid(&b3, &aid, &(RESERVE + INCREMENT * 2));
+
+        // Only b3's bid is held in escrow.
+        assert_eq!(h.token.balance(&h.mkt.address), RESERVE + INCREMENT * 2);
+        // b1 and b2 fully refunded.
+        assert_eq!(h.token.balance(&b1), RESERVE);
+        assert_eq!(h.token.balance(&b2), RESERVE + INCREMENT);
+
+        advance_time(&h, ONE_DAY);
+        h.mkt.settle_auction(&aid);
+
+        assert_eq!(h.bot.get_bot(&bot_id).owner, b3);
+    }
+}

@@ -115,6 +115,8 @@
 //!   Topics: ("initialized",), Data: (admin, bot_nft, fee_bps)
 //! - `listed`: Emitted when a bot is listed for sale.
 //!   Topics: ("listed", seller, listing_id), Data: (bot_id, price, currency)
+//! - `listed_priv`: Emitted when a bot is listed with a reserved buyer (#1601).
+//!   Topics: ("listed_priv", seller, listing_id), Data: (bot_id, price, currency, reserved_buyer)
 //! - `sold`: Emitted when a bot is purchased.
 //!   Topics: ("sold", seller, buyer), Data: (listing_id, bot_id, price, currency)
 //! - `offer_acc`: Emitted when an offer is accepted.
@@ -137,6 +139,16 @@
 //! - `paused` / `unpaused`: Emitted when the admin pauses or resumes trading.
 //! - `price_upd`: Emitted when a listing price changes.
 //!   Topics: ("price_upd", seller, listing_id), Data: (old_price, new_price)
+//! - `auction_crt`: Emitted when an auction is created (#1602).
+//!   Topics: ("auction_crt", seller, auction_id), Data: (bot_id, reserve_price, currency, ends_at)
+//! - `bid`: Emitted when a bid is placed (#1602).
+//!   Topics: ("bid", bidder, auction_id), Data: (amount, prev_bidder, prev_amount)
+//! - `auction_end`: Emitted when an auction is settled (#1602).
+//!   Topics: ("auction_end", seller, auction_id), Data: (bot_id, winner, amount, currency)
+//!   `winner` is `None` when the auction ends with no bids.
+//! - `auction_cxl`: Emitted when an auction is cancelled (#1602).
+//!   Topics: ("auction_cxl", seller, auction_id), Data: (bot_id, reason)
+//!   `reason` is `"seller"` or `"admin"`.
 
 use soroban_sdk::{
     contract, contractclient, contracterror, contractimpl, contracttype, symbol_short, token,
@@ -232,6 +244,10 @@ pub enum DataKey {
     NextOfferId,
     /// Platform fees accrued per currency and not yet withdrawn (persistent) (#426).
     Fees(Address),
+    /// An auction by id (persistent) (#1602).
+    Auction(u64),
+    /// Next auction id to assign (instance) (#1602).
+    NextAuctionId,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -252,6 +268,11 @@ pub struct Listing {
     /// `buy_bot` rejects purchases past this time; `reclaim_expired` returns
     /// the bot to the seller. Bounded to 1–90 days from `listed_at` (#423).
     pub expires_at: u64,
+    /// Optional address that is the sole permitted buyer (#1601).
+    /// `None` means the listing is public. When `Some(addr)`, only `addr`
+    /// may call `buy_bot` on this listing; any other buyer gets
+    /// `NotReservedBuyer`.
+    pub reserved_buyer: Option<Address>,
 }
 
 #[derive(Clone, Debug)]
@@ -366,6 +387,80 @@ pub enum MarketplaceError {
     ActiveListingsExist = 34,
     /// `reclaim_expired`: the listing is active and has not expired yet (#1402).
     ListingNotExpired = 35,
+    /// `batch_list`: the `requests` vec exceeds `MAX_BATCH_LIST` entries (#1600).
+    BatchTooLarge = 36,
+    /// `buy_bot`: the listing has a `reserved_buyer` and the caller is not
+    /// that address (#1601).
+    NotReservedBuyer = 37,
+    // ── #1602 auction errors ──────────────────────────────────────────────
+    /// `get_auction` / `place_bid` / `settle_auction` / `cancel_auction`:
+    /// no auction exists with the given id.
+    AuctionNotFound = 38,
+    /// `place_bid`: the auction's `ends_at` has already passed.
+    AuctionEnded = 39,
+    /// `settle_auction`: `ends_at` has not yet passed.
+    AuctionNotEnded = 40,
+    /// `cancel_auction` / `place_bid` on an auction that is no longer Active.
+    AuctionNotActive = 41,
+    /// `place_bid`: the bid is below the reserve price (first bid) or below
+    /// `highest_bid + min_increment` (subsequent bids).
+    BidTooLow = 42,
+    /// `cancel_auction` by the seller when at least one bid has been placed.
+    AuctionHasBids = 43,
+}
+
+/// Per-bot arguments for `batch_list` (#1600).
+#[derive(Clone)]
+#[contracttype]
+pub struct ListRequest {
+    pub bot_id: u64,
+    pub price: i128,
+    pub currency: Address,
+    pub duration_secs: u64,
+}
+
+/// Status of an auction (#1602).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[contracttype]
+pub enum AuctionStatus {
+    /// Accepting bids; `ends_at` has not passed.
+    Active,
+    /// `settle_auction` was called after `ends_at`; bot and funds distributed.
+    Settled,
+    /// Cancelled by the seller (no bids) or by admin; bot returned to seller.
+    Cancelled,
+}
+
+/// A time-boxed auction with escrow of the highest bid (#1602).
+///
+/// The contract holds the highest bid in its token balance for the duration
+/// of the auction.  When a new higher bid arrives the previous bid is
+/// refunded immediately so funds never accumulate.  After `ends_at` anyone
+/// may call `settle_auction` to distribute the bot and payment.
+#[derive(Clone, Debug, PartialEq)]
+#[contracttype]
+pub struct Auction {
+    pub id: u64,
+    pub seller: Address,
+    pub bot_id: u64,
+    pub bot_tier: BotTier,
+    /// Minimum first-bid amount in `currency` base units.
+    pub reserve_price: i128,
+    pub currency: Address,
+    /// Minimum raise over the current highest bid.  Every subsequent bid must
+    /// be `>= highest_bid + min_increment`.
+    pub min_increment: i128,
+    /// Ledger timestamp at which the auction opens (always <= created_at).
+    pub starts_at: u64,
+    /// Ledger timestamp after which no more bids are accepted.
+    pub ends_at: u64,
+    /// Platform fee locked at auction creation.
+    pub fee_bps: u32,
+    pub status: AuctionStatus,
+    /// Current highest bidder; `None` before the first bid.
+    pub highest_bidder: Option<Address>,
+    /// Current highest bid amount; `0` before the first bid.
+    pub highest_bid: i128,
 }
 
 /// Every bot tier, in order, for per-tier reporting.
@@ -400,6 +495,16 @@ pub const MAX_HISTORY_PAGE_LIMIT: u32 = 50;
 
 /// Hard upper bound on the platform fee, 10% (#1596).
 pub const MAX_FEE_BPS: u32 = 1_000;
+
+/// Maximum number of bots that may be listed in one `batch_list` call (#1600).
+/// Each item costs two cross-contract calls (`get_bot` + `transfer`), so the
+/// cap keeps the transaction within the resource budget.
+pub const MAX_BATCH_LIST: u32 = 10;
+
+/// Minimum auction duration in seconds (1 hour) (#1602).
+pub const MIN_AUCTION_DURATION: u64 = 3_600;
+/// Maximum auction duration in seconds (7 days) (#1602).
+pub const MAX_AUCTION_DURATION: u64 = 86_400 * 7;
 
 #[contract]
 pub struct MarketplaceContract;
@@ -663,6 +768,7 @@ impl MarketplaceContract {
             active: true,
             fee_bps: config.fee_bps,
             expires_at: now.saturating_add(duration_secs),
+            reserved_buyer: None,
         };
         env.storage()
             .persistent()
@@ -722,6 +828,415 @@ impl MarketplaceContract {
         Ok(listing_id)
     }
 
+    /// Same as `list_bot` but restricts purchase to `reserved_buyer` only
+    /// (#1601). Anyone may view the listing; only `reserved_buyer` may call
+    /// `buy_bot` on it. Useful for OTC trades where a price is agreed
+    /// off-chain and the seller wants to guarantee delivery to a specific
+    /// address.
+    ///
+    /// The reserved buyer may not be the seller (that would be a self-purchase
+    /// that can never complete).
+    ///
+    /// All other validation rules are identical to `list_bot`: duration
+    /// 1–90 days, positive price at or above the per-currency floor, currency
+    /// must be allowlisted, seller must own the bot, contract must not be
+    /// paused.
+    ///
+    /// Emits `listed_priv` instead of `listed` so indexers can distinguish
+    /// private listings.
+    ///   Topics: ("listed_priv", seller, listing_id)
+    ///   Data:   (bot_id, price, currency, reserved_buyer)
+    ///
+    /// Errors: all errors from `list_bot`, plus `SelfPurchase` when
+    /// `reserved_buyer == seller`.
+    pub fn list_bot_private(
+        env: Env,
+        seller: Address,
+        bot_id: u64,
+        price: i128,
+        currency: Address,
+        duration_secs: u64,
+        reserved_buyer: Address,
+    ) -> Result<u64, MarketplaceError> {
+        // The reserved buyer may not be the seller — that listing can never
+        // be purchased.
+        if reserved_buyer == seller {
+            return Err(MarketplaceError::SelfPurchase);
+        }
+
+        Self::check_and_set_lock(&env)?;
+
+        seller.require_auth();
+        if let Err(e) = Self::require_not_paused(&env) {
+            Self::clear_lock(&env);
+            return Err(e);
+        }
+
+        const MIN_DURATION: u64 = 86_400;
+        const MAX_DURATION: u64 = 86_400 * 90;
+        if !(MIN_DURATION..=MAX_DURATION).contains(&duration_secs) {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::InvalidExpiry);
+        }
+        if price <= 0 {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::InvalidPrice);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+
+        let listing_cap: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListingCap)
+            .unwrap_or(50);
+        let user_count: u32 = env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::UserActiveListingCount(seller.clone()))
+            .unwrap_or(0);
+        if user_count >= listing_cap && Self::live_user_listing_count(&env, &seller) >= listing_cap
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::TooManyListings);
+        }
+
+        if !Self::is_currency_allowed(&env, &currency) {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::UnsupportedCurrency);
+        }
+
+        let min_price = Self::min_price_for_currency(&env, &currency, config.fee_bps);
+        if price < min_price {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::PriceTooLow);
+        }
+
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+        let bot = match bot_client.try_get_bot(&bot_id) {
+            Ok(Ok(b)) => b,
+            _ => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::BotNotFound);
+            }
+        };
+        if bot.owner != seller {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::NotBotOwner);
+        }
+        let bot_tier = bot.tier;
+
+        let marketplace = env.current_contract_address();
+        if bot_client
+            .try_transfer(&bot_id, &seller, &marketplace)
+            .is_err()
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BotTransferFailed);
+        }
+
+        let listing_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextListingId)
+            .unwrap_or(1);
+        let next_listing_id = match listing_id.checked_add(1) {
+            Some(n) => n,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::Overflow);
+            }
+        };
+
+        let now = env.ledger().timestamp();
+        let listing = Listing {
+            id: listing_id,
+            seller: seller.clone(),
+            bot_id,
+            bot_tier,
+            price,
+            currency: currency.clone(),
+            listed_at: now,
+            active: true,
+            fee_bps: config.fee_bps,
+            expires_at: now.saturating_add(duration_secs),
+            reserved_buyer: Some(reserved_buyer.clone()),
+        };
+        env.storage()
+            .persistent()
+            .set(&DataKey::Listing(listing_id), &listing);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Listing(listing_id),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::BotListing(bot_id), &listing_id);
+        env.storage().persistent().extend_ttl(
+            &DataKey::BotListing(bot_id),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+
+        if let Err(e) = Self::append_listing_id(&env, listing_id) {
+            Self::clear_lock(&env);
+            return Err(e);
+        }
+        Self::on_listing_added(&env, &listing);
+        Self::append_user_listing(&env, &seller, listing_id);
+
+        let updated_count = match user_count.checked_add(1) {
+            Some(n) => n,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::Overflow);
+            }
+        };
+        env.storage().persistent().set(
+            &DataKey::UserActiveListingCount(seller.clone()),
+            &updated_count,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::UserActiveListingCount(seller.clone()),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+
+        env.storage()
+            .instance()
+            .set(&DataKey::NextListingId, &next_listing_id);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        env.events().publish(
+            (Symbol::new(&env, "listed_priv"), seller, listing_id),
+            (bot_id, price, currency, reserved_buyer),
+        );
+        Self::clear_lock(&env);
+        Ok(listing_id)
+    }
+
+    /// Escrow up to `MAX_BATCH_LIST` bots from `seller` into the marketplace
+    /// in one transaction, recording a `Listing` for each, and return the
+    /// assigned listing IDs in input order.
+    ///
+    /// The batch is **all-or-nothing**: if any single listing fails (bad price,
+    /// wrong owner, escrow transfer error, …) the whole invocation returns
+    /// that error and Soroban rolls back every escrow transfer that had already
+    /// happened, so no bots are ever partially escrowed.
+    ///
+    /// Auth: `seller.require_auth()` once for the whole batch.
+    ///
+    /// Errors: `BatchTooLarge` when `requests.len() > MAX_BATCH_LIST`,
+    /// `ContractPaused`, `NotInitialized`, `TooManyListings` when the batch
+    /// would push the seller past `get_listing_cap()`, plus any error that
+    /// `list_bot` can return for an individual item (the first failure
+    /// short-circuits the batch).
+    pub fn batch_list(
+        env: Env,
+        seller: Address,
+        requests: Vec<ListRequest>,
+    ) -> Result<Vec<u64>, MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        // Reject an oversized batch before any auth or storage access.
+        if requests.len() > MAX_BATCH_LIST {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BatchTooLarge);
+        }
+
+        // An empty batch is a no-op; still needs the lock for consistency.
+        if requests.is_empty() {
+            Self::clear_lock(&env);
+            return Ok(Vec::new(&env));
+        }
+
+        seller.require_auth();
+        if let Err(e) = Self::require_not_paused(&env) {
+            Self::clear_lock(&env);
+            return Err(e);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+        let listing_cap: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::ListingCap)
+            .unwrap_or(50);
+        let stored_count: u32 = env
+            .storage()
+            .persistent()
+            .get::<_, u32>(&DataKey::UserActiveListingCount(seller.clone()))
+            .unwrap_or(0);
+
+        // Pre-flight cap check: reject the whole batch before touching any
+        // state if it would put the seller over the cap. Use live_user_listing_count
+        // only when the stored count is already at/over cap (same logic as list_bot).
+        let live_count = if stored_count >= listing_cap {
+            Self::live_user_listing_count(&env, &seller)
+        } else {
+            stored_count
+        };
+        let batch_size = requests.len() as u32;
+        if live_count.saturating_add(batch_size) > listing_cap {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::TooManyListings);
+        }
+
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+        let marketplace = env.current_contract_address();
+        let now = env.ledger().timestamp();
+
+        // Read NextListingId once; we walk it forward through the loop and
+        // commit the final value after the loop so an aborted batch rolls back
+        // the counter as well.
+        let mut listing_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextListingId)
+            .unwrap_or(1);
+
+        let mut ids: Vec<u64> = Vec::new(&env);
+
+        for req in requests.iter() {
+            // ---- per-item validation (mirrors list_bot exactly) ----
+            const MIN_DUR: u64 = 86_400;      // 1 day
+            const MAX_DUR: u64 = 86_400 * 90; // 90 days
+            if !(MIN_DUR..=MAX_DUR).contains(&req.duration_secs) {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::InvalidExpiry);
+            }
+            if req.price <= 0 {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::InvalidPrice);
+            }
+            if !Self::is_currency_allowed(&env, &req.currency) {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::UnsupportedCurrency);
+            }
+            let min_price = Self::min_price_for_currency(&env, &req.currency, config.fee_bps);
+            if req.price < min_price {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::PriceTooLow);
+            }
+
+            // Ownership check before the escrow transfer (same split as list_bot #427).
+            let bot = match bot_client.try_get_bot(&req.bot_id) {
+                Ok(Ok(b)) => b,
+                _ => {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::BotNotFound);
+                }
+            };
+            if bot.owner != seller {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotBotOwner);
+            }
+            let bot_tier = bot.tier;
+
+            // Escrow the bot. Any error here propagates, and Soroban rolls
+            // back every transfer that already succeeded in this loop.
+            if bot_client
+                .try_transfer(&req.bot_id, &seller, &marketplace)
+                .is_err()
+            {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::BotTransferFailed);
+            }
+
+            let next_id = match listing_id.checked_add(1) {
+                Some(n) => n,
+                None => {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::Overflow);
+                }
+            };
+
+            let listing = Listing {
+                id: listing_id,
+                seller: seller.clone(),
+                bot_id: req.bot_id,
+                bot_tier,
+                price: req.price,
+                currency: req.currency.clone(),
+                listed_at: now,
+                active: true,
+                fee_bps: config.fee_bps,
+                expires_at: now.saturating_add(req.duration_secs),
+                reserved_buyer: None,
+            };
+
+            env.storage()
+                .persistent()
+                .set(&DataKey::Listing(listing_id), &listing);
+            env.storage().persistent().extend_ttl(
+                &DataKey::Listing(listing_id),
+                LEDGER_THRESHOLD,
+                LEDGER_BUMP,
+            );
+            env.storage()
+                .persistent()
+                .set(&DataKey::BotListing(req.bot_id), &listing_id);
+            env.storage().persistent().extend_ttl(
+                &DataKey::BotListing(req.bot_id),
+                LEDGER_THRESHOLD,
+                LEDGER_BUMP,
+            );
+
+            if let Err(e) = Self::append_listing_id(&env, listing_id) {
+                Self::clear_lock(&env);
+                return Err(e);
+            }
+            Self::on_listing_added(&env, &listing);
+            Self::append_user_listing(&env, &seller, listing_id);
+
+            env.events().publish(
+                (symbol_short!("listed"), seller.clone(), listing_id),
+                (req.bot_id, req.price, req.currency.clone()),
+            );
+
+            ids.push_back(listing_id);
+            listing_id = next_id;
+        }
+
+        // Commit the advanced NextListingId and the updated active count once,
+        // after all items have been processed successfully.
+        env.storage()
+            .instance()
+            .set(&DataKey::NextListingId, &listing_id);
+        let new_count = stored_count.saturating_add(batch_size);
+        env.storage().persistent().set(
+            &DataKey::UserActiveListingCount(seller.clone()),
+            &new_count,
+        );
+        env.storage().persistent().extend_ttl(
+            &DataKey::UserActiveListingCount(seller.clone()),
+            LEDGER_THRESHOLD,
+            LEDGER_BUMP,
+        );
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        Self::clear_lock(&env);
+        Ok(ids)
+    }
+
     /// Purchase the escrowed bot behind `listing_id` for `buyer`.
     ///
     /// Fee/royalty split on `listing.price`:
@@ -768,6 +1283,13 @@ impl MarketplaceContract {
         if listing.seller == buyer {
             Self::clear_lock(&env);
             return Err(MarketplaceError::SelfPurchase);
+        }
+        // #1601: private listing — only the reserved buyer may purchase.
+        if let Some(ref reserved) = listing.reserved_buyer {
+            if *reserved != buyer {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotReservedBuyer);
+            }
         }
         if !listing.active {
             Self::clear_lock(&env);
@@ -2196,6 +2718,575 @@ impl MarketplaceContract {
         Ok(())
     }
 
+    // ── #1602 Auctions ────────────────────────────────────────────────────
+
+    /// Escrow `bot_id` from `seller` and open a time-boxed auction (#1602).
+    ///
+    /// Parameters
+    /// - `reserve_price`: minimum first-bid amount (must be > 0 and >=
+    ///   `min_price(currency)`).
+    /// - `min_increment`: minimum raise over the current highest bid (must be
+    ///   >= 1).
+    /// - `duration_secs`: auction window, clamped to
+    ///   `MIN_AUCTION_DURATION..=MAX_AUCTION_DURATION` (1 hour – 7 days).
+    ///
+    /// The bot is transferred to the marketplace immediately.  The auction is
+    /// readable via `get_auction(id)` and the returned id.
+    ///
+    /// Auth: `seller.require_auth()`.
+    ///
+    /// Errors: `ContractPaused`, `NotInitialized`, `InvalidPrice` (reserve <=
+    /// 0), `PriceTooLow` (reserve < currency floor), `InvalidExpiry`
+    /// (duration out of range), `InvalidAmount` (min_increment < 1),
+    /// `UnsupportedCurrency`, `BotNotFound`, `NotBotOwner`,
+    /// `BotTransferFailed`, `Overflow`.
+    pub fn create_auction(
+        env: Env,
+        seller: Address,
+        bot_id: u64,
+        reserve_price: i128,
+        currency: Address,
+        min_increment: i128,
+        duration_secs: u64,
+    ) -> Result<u64, MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        seller.require_auth();
+        if let Err(e) = Self::require_not_paused(&env) {
+            Self::clear_lock(&env);
+            return Err(e);
+        }
+
+        if reserve_price <= 0 {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::InvalidPrice);
+        }
+        if min_increment < 1 {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::InvalidAmount);
+        }
+        if !(MIN_AUCTION_DURATION..=MAX_AUCTION_DURATION).contains(&duration_secs) {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::InvalidExpiry);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+
+        if !Self::is_currency_allowed(&env, &currency) {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::UnsupportedCurrency);
+        }
+
+        let floor = Self::min_price_for_currency(&env, &currency, config.fee_bps);
+        if reserve_price < floor {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::PriceTooLow);
+        }
+
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+        let bot = match bot_client.try_get_bot(&bot_id) {
+            Ok(Ok(b)) => b,
+            _ => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::BotNotFound);
+            }
+        };
+        if bot.owner != seller {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::NotBotOwner);
+        }
+        let bot_tier = bot.tier;
+
+        let marketplace = env.current_contract_address();
+        if bot_client
+            .try_transfer(&bot_id, &seller, &marketplace)
+            .is_err()
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BotTransferFailed);
+        }
+
+        let auction_id: u64 = env
+            .storage()
+            .instance()
+            .get(&DataKey::NextAuctionId)
+            .unwrap_or(1);
+        let next_auction_id = match auction_id.checked_add(1) {
+            Some(n) => n,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::Overflow);
+            }
+        };
+
+        let now = env.ledger().timestamp();
+        let auction = Auction {
+            id: auction_id,
+            seller: seller.clone(),
+            bot_id,
+            bot_tier,
+            reserve_price,
+            currency: currency.clone(),
+            min_increment,
+            starts_at: now,
+            ends_at: now.saturating_add(duration_secs),
+            fee_bps: config.fee_bps,
+            status: AuctionStatus::Active,
+            highest_bidder: None,
+            highest_bid: 0,
+        };
+        Self::write_auction(&env, &auction);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::NextAuctionId, &next_auction_id);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        env.events().publish(
+            (Symbol::new(&env, "auction_crt"), seller, auction_id),
+            (bot_id, reserve_price, currency, auction.ends_at),
+        );
+        Self::clear_lock(&env);
+        Ok(auction_id)
+    }
+
+    /// Place a bid on auction `auction_id`.
+    ///
+    /// The bid must be:
+    /// - >= `reserve_price` for the first bid, or
+    /// - >= `highest_bid + min_increment` for subsequent bids.
+    ///
+    /// The bid amount is pulled from `bidder` immediately.  If a previous
+    /// highest bidder exists their escrowed amount is refunded before the new
+    /// bid is recorded, so the contract never holds more than one bid at a
+    /// time.
+    ///
+    /// Auth: `bidder.require_auth()`.  Bidder may not be the seller.
+    ///
+    /// Errors: `ContractPaused`, `AuctionNotFound`, `SelfPurchase`,
+    /// `AuctionNotActive`, `AuctionEnded`, `UnsupportedCurrency`,
+    /// `BidTooLow`, `PaymentFailed`, `Overflow`.
+    pub fn place_bid(
+        env: Env,
+        bidder: Address,
+        auction_id: u64,
+        amount: i128,
+    ) -> Result<(), MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        bidder.require_auth();
+        if let Err(e) = Self::require_not_paused(&env) {
+            Self::clear_lock(&env);
+            return Err(e);
+        }
+
+        let mut auction = match Self::load_auction(&env, auction_id) {
+            Ok(a) => a,
+            Err(e) => {
+                Self::clear_lock(&env);
+                return Err(e);
+            }
+        };
+
+        if auction.seller == bidder {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::SelfPurchase);
+        }
+        if auction.status != AuctionStatus::Active {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionNotActive);
+        }
+        if env.ledger().timestamp() >= auction.ends_at {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionEnded);
+        }
+        if !Self::is_currency_allowed(&env, &auction.currency) {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::UnsupportedCurrency);
+        }
+
+        // Bid floor: first bid must meet the reserve; later bids must exceed
+        // the current highest by at least min_increment.
+        let min_bid = if auction.highest_bid == 0 {
+            auction.reserve_price
+        } else {
+            match auction.highest_bid.checked_add(auction.min_increment) {
+                Some(v) => v,
+                None => {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::Overflow);
+                }
+            }
+        };
+        if amount < min_bid {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BidTooLow);
+        }
+
+        let marketplace = env.current_contract_address();
+        let token_client = token::Client::new(&env, &auction.currency);
+
+        // Refund the outgoing highest bidder first so the contract never holds
+        // more than one bid at a time.
+        let prev_bidder = auction.highest_bidder.clone();
+        let prev_amount = auction.highest_bid;
+        if let Some(ref prev) = prev_bidder {
+            if token_client
+                .try_transfer(&marketplace, prev, &prev_amount)
+                .is_err()
+            {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::PaymentFailed);
+            }
+        }
+
+        // Pull the new bid into escrow.
+        if token_client
+            .try_transfer(&bidder, &marketplace, &amount)
+            .is_err()
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::PaymentFailed);
+        }
+
+        auction.highest_bidder = Some(bidder.clone());
+        auction.highest_bid = amount;
+        Self::write_auction(&env, &auction);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        env.events().publish(
+            (symbol_short!("bid"), bidder, auction_id),
+            (amount, prev_bidder, prev_amount),
+        );
+        Self::clear_lock(&env);
+        Ok(())
+    }
+
+    /// Settle an ended auction (#1602).  Permissionless: anyone may call
+    /// this after `ends_at` has passed.
+    ///
+    /// **With a winning bid**: the bot is transferred to the highest bidder,
+    /// the platform fee is retained, the royalty is paid to the original
+    /// minter (unless minter == seller), and the seller receives the
+    /// remainder.
+    ///
+    /// **No bids**: the bot is returned to the seller and no funds move.
+    ///
+    /// Emits `auction_end`.
+    ///
+    /// Errors: `AuctionNotFound`, `AuctionNotActive`, `AuctionNotEnded`,
+    /// `NotInitialized`, `BotTransferFailed`, `PaymentFailed`, `Overflow`.
+    pub fn settle_auction(env: Env, auction_id: u64) -> Result<(), MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        let mut auction = match Self::load_auction(&env, auction_id) {
+            Ok(a) => a,
+            Err(e) => {
+                Self::clear_lock(&env);
+                return Err(e);
+            }
+        };
+
+        if auction.status != AuctionStatus::Active {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionNotActive);
+        }
+        if env.ledger().timestamp() < auction.ends_at {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionNotEnded);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+
+        let marketplace = env.current_contract_address();
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+
+        match auction.highest_bidder.clone() {
+            None => {
+                // No bids: return the bot to the seller.
+                if bot_client
+                    .try_transfer(&auction.bot_id, &marketplace, &auction.seller)
+                    .is_err()
+                {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::BotTransferFailed);
+                }
+                auction.status = AuctionStatus::Settled;
+                Self::write_auction(&env, &auction);
+                env.events().publish(
+                    (
+                        Symbol::new(&env, "auction_end"),
+                        auction.seller.clone(),
+                        auction_id,
+                    ),
+                    (
+                        auction.bot_id,
+                        auction.highest_bidder.clone(),
+                        0_i128,
+                        auction.currency.clone(),
+                    ),
+                );
+            }
+            Some(ref winner) => {
+                let bot = match bot_client.try_get_bot(&auction.bot_id) {
+                    Ok(Ok(b)) => b,
+                    _ => {
+                        Self::clear_lock(&env);
+                        return Err(MarketplaceError::BotTransferFailed);
+                    }
+                };
+
+                let platform_fee =
+                    match Self::bps_of(auction.highest_bid, auction.fee_bps) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            Self::clear_lock(&env);
+                            return Err(e);
+                        }
+                    };
+                let royalty =
+                    match Self::bps_of(auction.highest_bid, config.royalty_bps) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            Self::clear_lock(&env);
+                            return Err(e);
+                        }
+                    };
+                let pay_royalty = royalty > 0 && bot.minter != auction.seller;
+                let seller_payout = {
+                    let v = match auction
+                        .highest_bid
+                        .checked_sub(platform_fee)
+                        .and_then(|v| v.checked_sub(royalty))
+                    {
+                        Some(v) => v,
+                        None => {
+                            Self::clear_lock(&env);
+                            return Err(MarketplaceError::Overflow);
+                        }
+                    };
+                    if royalty > 0 && !pay_royalty {
+                        match v.checked_add(royalty) {
+                            Some(v) => v,
+                            None => {
+                                Self::clear_lock(&env);
+                                return Err(MarketplaceError::Overflow);
+                            }
+                        }
+                    } else {
+                        v
+                    }
+                };
+
+                // Transfer the bot to the winner first (mirrors buy_bot).
+                if bot_client
+                    .try_transfer(&auction.bot_id, &marketplace, winner)
+                    .is_err()
+                {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::BotTransferFailed);
+                }
+
+                let token_client = token::Client::new(&env, &auction.currency);
+
+                if seller_payout > 0
+                    && token_client
+                        .try_transfer(
+                            &marketplace,
+                            &auction.seller,
+                            &seller_payout,
+                        )
+                        .is_err()
+                {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::PaymentFailed);
+                }
+
+                if let Err(e) =
+                    Self::accrue_fee(&env, &auction.currency, platform_fee)
+                {
+                    Self::clear_lock(&env);
+                    return Err(e);
+                }
+
+                if pay_royalty
+                    && token_client
+                        .try_transfer(&marketplace, &bot.minter, &royalty)
+                        .is_err()
+                {
+                    Self::clear_lock(&env);
+                    return Err(MarketplaceError::PaymentFailed);
+                }
+
+                if let Err(e) =
+                    Self::record_sale(&env, auction.bot_tier, auction.highest_bid)
+                {
+                    Self::clear_lock(&env);
+                    return Err(e);
+                }
+
+                auction.status = AuctionStatus::Settled;
+                Self::write_auction(&env, &auction);
+                env.events().publish(
+                    (
+                        Symbol::new(&env, "auction_end"),
+                        auction.seller.clone(),
+                        auction_id,
+                    ),
+                    (
+                        auction.bot_id,
+                        auction.highest_bidder.clone(),
+                        auction.highest_bid,
+                        auction.currency.clone(),
+                    ),
+                );
+            }
+        }
+
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+        Self::clear_lock(&env);
+        Ok(())
+    }
+
+    /// Cancel an active auction (#1602).
+    ///
+    /// **Seller**: may cancel only while no bid has been placed.
+    ///
+    /// **Admin**: may cancel at any time, even with an outstanding bid; the
+    /// highest bid is refunded to the bidder and the bot is returned to the
+    /// seller.
+    ///
+    /// Auth: `caller.require_auth()`.
+    ///
+    /// Errors: `AuctionNotFound`, `AuctionNotActive`, `Unauthorized`,
+    /// `AuctionHasBids` (seller cancel with bids present), `NotInitialized`,
+    /// `BotTransferFailed`, `PaymentFailed`.
+    pub fn cancel_auction(
+        env: Env,
+        caller: Address,
+        auction_id: u64,
+    ) -> Result<(), MarketplaceError> {
+        Self::check_and_set_lock(&env)?;
+
+        caller.require_auth();
+
+        let mut auction = match Self::load_auction(&env, auction_id) {
+            Ok(a) => a,
+            Err(e) => {
+                Self::clear_lock(&env);
+                return Err(e);
+            }
+        };
+
+        if auction.status != AuctionStatus::Active {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionNotActive);
+        }
+
+        let config: Config = match env.storage().instance().get(&DataKey::Config) {
+            Some(c) => c,
+            None => {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::NotInitialized);
+            }
+        };
+
+        let is_admin = caller == config.admin;
+        let is_seller = caller == auction.seller;
+
+        if !is_admin && !is_seller {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Sellers may not cancel once bidding has started.
+        if is_seller && !is_admin && auction.highest_bid > 0 {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::AuctionHasBids);
+        }
+
+        // Refund the highest bid if present (always happens on admin cancel).
+        if let Some(ref bidder) = auction.highest_bidder.clone() {
+            let token_client = token::Client::new(&env, &auction.currency);
+            let marketplace = env.current_contract_address();
+            if token_client
+                .try_transfer(&marketplace, bidder, &auction.highest_bid)
+                .is_err()
+            {
+                Self::clear_lock(&env);
+                return Err(MarketplaceError::PaymentFailed);
+            }
+        }
+
+        // Return the escrowed bot to the seller.
+        let marketplace = env.current_contract_address();
+        let bot_client = BotNFTContractClient::new(&env, &config.bot_nft);
+        if bot_client
+            .try_transfer(&auction.bot_id, &marketplace, &auction.seller)
+            .is_err()
+        {
+            Self::clear_lock(&env);
+            return Err(MarketplaceError::BotTransferFailed);
+        }
+
+        auction.status = AuctionStatus::Cancelled;
+        Self::write_auction(&env, &auction);
+        env.storage()
+            .instance()
+            .extend_ttl(LEDGER_THRESHOLD, LEDGER_BUMP);
+
+        let reason = if is_admin && !is_seller {
+            symbol_short!("admin")
+        } else {
+            symbol_short!("seller")
+        };
+        env.events().publish(
+            (
+                Symbol::new(&env, "auction_cxl"),
+                auction.seller.clone(),
+                auction_id,
+            ),
+            (auction.bot_id, reason),
+        );
+        Self::clear_lock(&env);
+        Ok(())
+    }
+
+    /// Retrieve an auction record by id.  Historical auctions (Settled,
+    /// Cancelled) remain readable.
+    ///
+    /// Errors: `AuctionNotFound`.
+    pub fn get_auction(env: Env, auction_id: u64) -> Result<Auction, MarketplaceError> {
+        Self::load_auction(&env, auction_id)
+    }
+
+    /// The next auction id that will be assigned.  `1` before any auction
+    /// has been created.
+    pub fn next_auction_id(env: Env) -> u64 {
+        env.storage()
+            .instance()
+            .get(&DataKey::NextAuctionId)
+            .unwrap_or(1)
+    }
+
     // ---- offer and fee helpers ----
 
     /// Return `offer`'s escrow to its buyer, mark it cancelled and drop it
@@ -2765,7 +3856,22 @@ impl MarketplaceContract {
         env.storage().instance().remove(&DataKey::Locked);
     }
 
-    fn is_currency_allowed(env: &Env, currency: &Address) -> bool {
+    // ── Auction storage helpers (#1602) ──────────────────────────────────
+
+    fn write_auction(env: &Env, auction: &Auction) {
+        let key = DataKey::Auction(auction.id);
+        env.storage().persistent().set(&key, auction);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, LEDGER_THRESHOLD, LEDGER_BUMP);
+    }
+
+    fn load_auction(env: &Env, auction_id: u64) -> Result<Auction, MarketplaceError> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::Auction(auction_id))
+            .ok_or(MarketplaceError::AuctionNotFound)
+    }    fn is_currency_allowed(env: &Env, currency: &Address) -> bool {
         let allowed: Option<Vec<Address>> =
             env.storage().instance().get(&DataKey::AllowedCurrencies);
         if let Some(currencies) = allowed {
